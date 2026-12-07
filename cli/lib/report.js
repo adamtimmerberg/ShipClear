@@ -129,7 +129,7 @@ const EXPLAIN = {
   'generic-secret': {
     title: 'A value that looks like a credential is hardcoded',
     why: 'Something named like a key, token, or password is assigned directly in the code. If it\'s real, it leaks with the repo.',
-    fix: 'If it\'s a real credential: move it to .env and rotate it (log in to whichever service issued it and generate a new one). If it\'s a harmless placeholder, make it look like one (empty, or "REPLACE_ME") so scanners stay calm — or add the file to .shipclearignore.',
+    fix: 'If it\'s a real credential: move it to .env and rotate it (log in to whichever service issued it and generate a new one). If it\'s a harmless placeholder, make it look like one (empty, or "REPLACE_ME") so scanners stay calm — or add that file to .shipclearignore, which stops ShipClear pattern-matching its contents (it never stops the checks for a committed .env or private key).',
   },
   'debug-mode-on': {
     title: 'Debug mode is switched on',

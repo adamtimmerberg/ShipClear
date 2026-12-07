@@ -60,6 +60,12 @@ That's the "Semantic checks" section at the bottom of `SHIP-REPORT.md`, and it's
 
 Expected. Deleting the fake account also removed what your login checked against, so you need a *real* login system now. The easiest path: ask the AI assistant you built the app with to "replace the hardcoded login with a real login system." (Common choices it might use: Supabase Auth, Clerk, Auth0, NextAuth — but you don't have to choose; it can.)
 
+## "My badge is a broken image"
+
+Your repo is almost certainly private. GitHub doesn't publish badges for private repositories — the badge address returns "not found" to every request, even yours while you're signed in — so there's nothing for the README to draw. Nothing is wrong with your workflow or your gate.
+
+Delete the badge line from your README (the one starting `[![ShipClear]`). Leave `.github/workflows/shipclear.yml` where it is if you want the gate to keep running on every push — GitHub will still email you when a push fails it, and the **Actions** tab still shows each result. Run `npx shipclear badge` again if you ever make the repo public.
+
 ## "My badge says `no status` / is grey"
 
 Nothing has been checked yet, and the badge is saying so rather than guessing. It turns green or red after the first push that runs the workflow — check the **Actions** tab of your repo on GitHub. If no run appears there at all: make sure you committed **and pushed** `.github/workflows/shipclear.yml`, and that Actions is enabled for the repo (Settings → Actions → General).

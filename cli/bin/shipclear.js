@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
-import { runGate } from '../lib/checks.js';
+import { runGate, isEnvFile, isKeyFile } from '../lib/checks.js';
 import { applyFixes, resetHistory, installHook, envExampleFrom, GITIGNORE_BLOCK } from '../lib/fix.js';
 import { renderTerminal, renderMarkdown, verdictOf, VERDICT_TEXT, banner, checkLine, checksHeading } from '../lib/report.js';
 import { REGISTRY } from '../lib/registry.js';
@@ -102,11 +102,26 @@ function cmdScanStaged(root, quiet) {
   const ignored = loadIgnore(root);
   const blockers = [];
   for (const rel of stagedFiles(root)) {
-    if (ignored(rel)) continue;
-    if (/^\.env(\..+)?$/.test(path.posix.basename(rel)) && !/\.(example|sample|template)$/.test(rel)) {
+    // The identity guards run first and do not consult .shipclearignore.
+    // A path cannot be a false positive for "is this a .env" — it either is
+    // or it is not — so there is nothing here a user could need to silence,
+    // and the ignore check used to sit above these: putting `.env` in
+    // .shipclearignore to quiet a pattern false positive also stopped this
+    // hook from blocking a staged .env. The ignore file silences content
+    // pattern matching, below, which is the only thing it can be right about.
+    if (isEnvFile(rel)) {
       blockers.push({ rel, reason: 'this is a .env secrets file — it must never be committed' });
       continue;
     }
+    // Key files by identity too. A .p12 or .pfx is binary, so stagedContent
+    // returns null and the content scan below never saw it — a private key
+    // could be committed with nothing printed. A .pem was caught only if its
+    // base64 body happened to match, which is a weaker test than its name.
+    if (isKeyFile(rel)) {
+      blockers.push({ rel, reason: 'this is a private key file — it must never be committed' });
+      continue;
+    }
+    if (ignored(rel)) continue;
     const content = stagedContent(root, rel);
     if (content === null) continue;
     for (const hit of findSecrets(content, { includeGeneric: false })) {
@@ -123,7 +138,14 @@ function cmdScanStaged(root, quiet) {
   console.error('\n🛑 ShipClear blocked this commit — it contains secrets:\n');
   for (const b of blockers) console.error(`   • ${b.rel} — ${b.reason}`);
   console.error('\nMove secrets to .env, restage, and commit again.');
-  console.error('(If this is a confirmed false positive, add the path to .shipclearignore.)\n');
+  // Scoped deliberately. This advice used to read as "add the path and the
+  // problem goes away", and for a .env it did: the path also dropped out of
+  // the committed-secrets checks and this hook. It silences pattern matches
+  // on code, and nothing else — say so, and say what it will not do.
+  console.error('(If a line above is a confirmed false positive, add that code file to');
+  console.error(' .shipclearignore — it stops ShipClear pattern-matching that file\'s contents.');
+  console.error(' It will not let you commit a .env or a private key: that is never a false');
+  console.error(' positive, and those are always blocked.)\n');
   return 1;
 }
 

@@ -165,6 +165,8 @@ Most badges are a static green image: paste it once and it keeps vouching for ev
 | 🔴 **failing** | a commit landed that ShipClear would not clear |
 | ⚪ **no status** | nothing has been checked, so nothing is claimed |
 
+**Public repositories only.** GitHub serves no badge image for a private repo: the badge SVG returns `404` to every requester — including you, signed in, looking at your own README — so the line renders as a broken image rather than any of the three states above. That is GitHub's limitation, not a ShipClear setting, and `shipclear badge` has no way to see it: it installs the badge on a private repo too. If yours is private, delete the badge line from your README and run `shipclear badge` again once the repo is public. The workflow it installed is worth keeping either way — the gate still runs on every push and GitHub still tells you when a push fails it; only the picture is unavailable.
+
 The workflow runs `shipclear ship --no-fix --strict`: `--no-fix` so the verdict describes the commit as pushed rather than a copy the job quietly repaired, and `--strict` so only a full CLEARED counts as green. Skipping the gate locally can't produce a green badge — only a real passing run on GitHub can. (`--strict` is useful in your own CI for the same reason.)
 
 Deleting the workflow or turning off Actions doesn't fake a green badge either — the badge drops to "no status". Nothing stops someone from deliberately pointing the badge at a different workflow; it defends against forgetting, not fraud.

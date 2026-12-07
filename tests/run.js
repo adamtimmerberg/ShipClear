@@ -34,7 +34,15 @@ function check(name, condition, detail = '') {
 function copyFixture(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    const name = entry.name.startsWith('dot-') ? '.' + entry.name.slice(4) : entry.name;
+    // Two mechanical renames, both so a fixture file can be a thing our own
+    // repo must not contain. `dot-` → `.` keeps fixture dotfiles from being
+    // matched by our .gitignore/.shipclearignore (see the gotcha page); the
+    // `.fixture` suffix is stripped so a fixture can be a real private key
+    // or secrets file in the temp repo without this repo tracking one. The
+    // committed-key-files check reads the unfiltered tracked list now, and it
+    // is right to: a tracked .pem is a tracked .pem, fixture or not.
+    let name = entry.name.startsWith('dot-') ? '.' + entry.name.slice(4) : entry.name;
+    if (name.endsWith('.fixture')) name = name.slice(0, -'.fixture'.length);
     const from = path.join(src, entry.name);
     const to = path.join(dest, name);
     if (entry.isDirectory()) copyFixture(from, to);
@@ -928,6 +936,107 @@ console.log('\ngit commit guard');
     check('…with a ShipClear-worded warning, not raw npm output', /ShipClear guard: could not run/.test(open.stderr));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+// --- .shipclearignore silences pattern matching, never a secrets-file check ---
+// The remedy ShipClear itself recommends for a false positive ("add the path
+// to .shipclearignore") used to disable two safety nets at once: the critical
+// that fires when a .env is actually committed, and the pre-commit hook that
+// blocks staging one. A user who followed that advice to quiet a false alarm
+// switched off the protection that matters most and was told nothing — the
+// report went on printing "[/] Committed .env files — nothing found", which
+// was not a result but an absence of one.
+//
+// The rule these pin: a check that reads only a path's *identity* cannot have
+// a false positive, so the ignore file does not reach it. A check that reads
+// *contents* can, so it does.
+console.log('\n.shipclearignore scope');
+{
+  const SECRET = 'A9f3Kd7Lq2Wz8Xc1Vb5Nm' + '4Jh6Gy0Tr3Us7Ip9Oe';
+  const KEY_BODY = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC' + 'abcdefghijklmnop';
+  const pem = `-----BEGIN PRIVATE KEY-----\n${KEY_BODY}\n-----END PRIVATE KEY-----\n`;
+
+  const dir = emptyRepo('ignore-scope');
+  // Everything a user would reach for to silence a .env false positive, plus
+  // a code file, which is the one thing it is legitimately for.
+  fs.writeFileSync(path.join(dir, '.shipclearignore'),
+    '.env\ndeploy.pem\nsweep.pem\nnoisy.js\n');
+  fs.writeFileSync(path.join(dir, '.env'), `API_KEY=${SECRET}\n`);
+  fs.writeFileSync(path.join(dir, 'deploy.pem'), pem);
+  fs.writeFileSync(path.join(dir, 'sweep.pem'), pem);
+  fs.writeFileSync(path.join(dir, 'noisy.js'), `const k = "${FAKE_ANTHROPIC_KEY}";\n`);
+  const git = (...args) => execFileSync('git', ['-c', 'user.email=t@t.co', '-c', 'user.name=T',
+    '-c', 'commit.gpgsign=false', ...args], { cwd: dir, stdio: 'ignore' });
+  // .env and deploy.pem committed; sweep.pem left untracked.
+  git('add', '-f', '.env', 'deploy.pem', 'noisy.js', '.shipclearignore');
+  git('commit', '-q', '-m', 'init');
+
+  const g = runGate(dir);
+  const ids = g.findings.map((f) => `${f.id}@${f.file}`);
+
+  check('an ignored .env that is committed is still a critical',
+    g.findings.some((f) => f.id === 'env-tracked' && f.file === '.env' && f.severity === 'critical'),
+    JSON.stringify(ids));
+  check('an ignored private key that is committed is still a critical',
+    g.findings.some((f) => f.id === 'key-file-tracked' && f.file === 'deploy.pem' && f.severity === 'critical'),
+    JSON.stringify(ids));
+  check('an ignored key file the next `git add -A` would sweep in is still flagged',
+    g.findings.some((f) => f.id === 'key-file-uncommitted' && f.file === 'sweep.pem'),
+    JSON.stringify(ids));
+  check('...so the verdict is DO NOT SHIP, not a silent clear',
+    verdictOf(g.findings) === 'DO_NOT_SHIP', verdictOf(g.findings));
+  check('...and those checks report findings rather than passing on an empty list',
+    ['committed-env-files', 'committed-key-files', 'uncommitted-key-files']
+      .every((id) => g.checks.find((c) => c.id === id).status === 'findings'),
+    JSON.stringify(g.checks.filter((c) => /committed|key-files/.test(c.id))));
+
+  // The other half of the rule: the ignore file must keep doing its real job.
+  check('an ignored code file is still exempt from content pattern matching',
+    !g.findings.some((f) => f.file === 'noisy.js'), JSON.stringify(ids));
+
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+// The hook is the net that actually stops the leak, rather than reporting on
+// it afterwards — so the same rule has to hold there, and `ignored(rel)` used
+// to be tested above the .env guard rather than below it.
+{
+  const KEY_BODY = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC' + 'abcdefghijklmnop';
+  const staged = (files, ignoreList) => {
+    const dir = emptyRepo('ignore-scope-hook');
+    fs.writeFileSync(path.join(dir, '.shipclearignore'), ignoreList);
+    for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), body);
+    execFileSync('git', ['add', '-f', ...Object.keys(files)], { cwd: dir, stdio: 'ignore' });
+    const r = spawnSync('node', [path.join(here, '../cli/bin/shipclear.js'), 'scan', '--staged'],
+      { cwd: dir, encoding: 'utf8' });
+    fs.rmSync(dir, { recursive: true, force: true });
+    return r;
+  };
+
+  const env = staged({ '.env': 'API_KEY=whatever\n' }, '.env\n');
+  check('the commit guard blocks a staged .env even when .shipclearignore lists it',
+    env.status === 1, `exit ${env.status}: ${env.stdout}${env.stderr}`);
+  check('...and says it is a .env secrets file',
+    /\.env secrets file/.test(env.stderr), env.stderr);
+
+  // Binary, so stagedContent returns null: before the identity guard this
+  // file reached no check at all and was committed in silence.
+  const p12 = staged({ 'client.p12': Buffer.from([0x30, 0x82, 0x04, 0x00, 0xff, 0x00]).toString('binary') },
+    'client.p12\n');
+  check('the commit guard blocks a staged binary private key (.p12), which no content scan could see',
+    p12.status === 1, `exit ${p12.status}: ${p12.stdout}${p12.stderr}`);
+  check('...and says it is a private key file',
+    /private key file/.test(p12.stderr), p12.stderr);
+
+  const pem = staged({ 'id_rsa': `-----BEGIN PRIVATE KEY-----\n${KEY_BODY}\n-----END PRIVATE KEY-----\n` },
+    'id_rsa\n');
+  check('the commit guard blocks a staged id_rsa even when .shipclearignore lists it',
+    pem.status === 1, `exit ${pem.status}: ${pem.stdout}${pem.stderr}`);
+
+  // And still lets through what the ignore file is actually for.
+  const noisy = staged({ 'noisy.js': `const k = "${FAKE_ANTHROPIC_KEY}";\n` }, 'noisy.js\n');
+  check('the commit guard still honours .shipclearignore for a code file\'s contents',
+    noisy.status === 0, `exit ${noisy.status}: ${noisy.stdout}${noisy.stderr}`);
 }
 
 // --- the test-account registry the prevention rules point at ---

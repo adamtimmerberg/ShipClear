@@ -99,6 +99,8 @@ git add -A && git commit -m "add ShipClear badge" && git push
 
 That workflow is the point. Every time you push, GitHub re-runs the gate on the code you actually pushed, and the badge shows the real result — green while every pushed commit clears, red the moment one doesn't, and grey ("no status") before anything has been checked. You never update it by hand, and you can't make it green by skipping the gate on your laptop.
 
+**Only works on a public repo.** On a private repository GitHub refuses to serve the badge image to anyone at all — you included — so it shows up as a broken image. `shipclear badge` can't tell the difference and installs it anyway, so if your repo is private, delete the badge line from your README. Keep `.github/workflows/shipclear.yml`: the gate still runs on every push and GitHub emails you if a push fails it, which is most of the value. Add the badge when you make the repo public.
+
 **Expect grey at first.** Until that first push triggers the workflow, the badge honestly reports that nothing has been checked yet.
 
 **If it goes red,** run `npx shipclear ship` locally, fix what it lists, and push again. Red isn't the badge being broken — it's the badge doing its job.

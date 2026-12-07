@@ -25,9 +25,11 @@ const DOC_EXT = new Set(['.md', '.mdx', '.mdc', '.rst', '.txt']);
 // shareable project config — only the local/private pieces are artifacts.
 const AGENT_ARTIFACTS = ['.claude/settings.local.json', '.codex/', '.aider', '.specstory/'];
 
-const isEnvFile = (rel) => ENV_FILE.test(path.posix.basename(rel)) && !isEnvTemplate(rel);
+// Exported for the pre-commit hook, which must ask the same question the gate
+// asks — one definition of "this is a secrets file", used by both.
+export const isEnvFile = (rel) => ENV_FILE.test(path.posix.basename(rel)) && !isEnvTemplate(rel);
 const isEnvTemplate = (rel) => ENV_TEMPLATE.test(path.posix.basename(rel));
-const isKeyFile = (rel) => KEY_FILE.test(rel);
+export const isKeyFile = (rel) => KEY_FILE.test(rel);
 const isDataFile = (rel) => DATA_FILE_EXT.has(path.extname(rel).toLowerCase());
 const isDocFile = (rel) => DOC_EXT.has(path.extname(rel).toLowerCase());
 // A database password in a compose/k8s file needs an extra rotation step that
@@ -104,10 +106,28 @@ function buildContext(root, quick) {
   // Keeping them separate is the whole design: widening one list would have
   // reported an untracked .env as "your .env is checked into git" — a false
   // critical, and the reason this fix needed a decision rather than an edit.
-  const trackedList = inGit ? trackedFiles(root).filter((f) => !ignored(f)) : [];
-  const untrackedList = inGit
-    ? untrackedFiles(root).filter((f) => !ignored(f) && !isSkippedPath(f))
-    : [];
+  //
+  // And a third distinction, cutting across both: whether .shipclearignore
+  // gets a say. It silences *content pattern matching*, which is the only
+  // thing it can ever be right about — a regex can match the wrong bytes.
+  // It must not reach the checks that judge a path's *identity*: "is this a
+  // .env, a private key, the test-login store, and is it committed or one
+  // `git add -A` from it". Those never open the file, so a false positive is
+  // impossible — .env either is or is not .env — and there is nothing a user
+  // could legitimately need to silence.
+  //
+  // Conflating the two meant the remedy ShipClear itself recommends for a
+  // false positive ("add the path to .shipclearignore") silently disabled
+  // the critical that fires when a .env is actually committed, and the
+  // pre-commit hook that blocks staging one. A user who followed that advice
+  // to quiet a false alarm switched off the protection that matters most and
+  // was told nothing. A path being a confirmed false positive for pattern
+  // matching never means "and also stop checking whether I committed a
+  // secrets file."
+  const trackedAll = inGit ? trackedFiles(root) : [];
+  const untrackedAll = inGit ? untrackedFiles(root).filter((f) => !isSkippedPath(f)) : [];
+  const trackedList = trackedAll.filter((f) => !ignored(f));
+  const untrackedList = untrackedAll.filter((f) => !ignored(f));
   const allFiles = inGit
     ? [...trackedList, ...untrackedList]
     : walkFiles(root).filter((f) => !ignored(f));
@@ -128,6 +148,9 @@ function buildContext(root, quick) {
     hasCommits: inGit && hasCommits(root),
     trackedList,
     untrackedList,
+    // Unfiltered: the identity checks only. See the note in buildContext.
+    trackedAll,
+    untrackedAll,
     uncommitted: new Set(untrackedList),
     allFiles,
     notes,
@@ -290,7 +313,9 @@ const RUNNERS = {
 
   'committed-env-files': (c) => {
     const out = [];
-    for (const rel of c.trackedList) {
+    // trackedAll, not trackedList: .shipclearignore does not get a vote on
+    // whether a committed .env is a committed .env.
+    for (const rel of c.trackedAll) {
       if (isEnvFile(rel)) out.push({ id: 'env-tracked', severity: 'critical', file: rel });
     }
     return out;
@@ -298,7 +323,7 @@ const RUNNERS = {
 
   'committed-key-files': (c) => {
     const out = [];
-    for (const rel of c.trackedList) {
+    for (const rel of c.trackedAll) {
       if (!isEnvFile(rel) && isKeyFile(rel)) out.push({ id: 'key-file-tracked', severity: 'critical', file: rel });
     }
     return out;
@@ -306,7 +331,7 @@ const RUNNERS = {
 
   'committed-test-logins': (c) => {
     const out = [];
-    for (const rel of c.trackedList) {
+    for (const rel of c.trackedAll) {
       // The prevention rules tell the AI to keep generated test credentials
       // here, git-ignored. If it's tracked, that ignore never happened.
       if (!isEnvFile(rel) && !isKeyFile(rel) && rel.startsWith('.shipclear/')) {
@@ -337,7 +362,10 @@ const RUNNERS = {
   // A private key sitting in the project folder has leaked nothing, so this
   // is not a critical — but it is one command away from being one, and the
   // .gitignore line that prevents it costs nothing.
-  for (const rel of c.untrackedList) {
+  // untrackedAll: same rule. This one was filtered too — ignoring a path
+  // also removed the warning that the next `git add -A` would sweep the key
+  // file in, which is the finding that exists to stop the leak happening.
+  for (const rel of c.untrackedAll) {
     if (isKeyFile(rel)) out.push({ id: 'key-file-uncommitted', severity: 'high', file: rel });
   }
     return out;
