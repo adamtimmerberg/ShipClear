@@ -110,3 +110,5 @@ If your project isn't on GitHub yet, `shipclear badge` will tell you so and stop
 ## False positives
 
 Real-world code sometimes trips a pattern. Add the file path to a `.shipclearignore` in your project root (one path or glob per line) — and please [tell us](https://github.com/adamtimmerberg/ShipClear/issues/new?template=false_positive.md) so the pattern gets fixed for everyone.
+
+**What it does and does not switch off.** `.shipclearignore` stops ShipClear reading that file's *contents* looking for patterns. It never stops the checks that go by a file's name: whether you have committed a `.env` or a private key, and whether your next commit is about to. Those cannot be false positives — a `.env` either is or is not a `.env` — so listing one does not hide it, and the commit guard still blocks it. You cannot accidentally switch off the protection that matters most.

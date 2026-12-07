@@ -60,6 +60,14 @@ That's the "Semantic checks" section at the bottom of `SHIP-REPORT.md`, and it's
 
 Expected. Deleting the fake account also removed what your login checked against, so you need a *real* login system now. The easiest path: ask the AI assistant you built the app with to "replace the hardcoded login with a real login system." (Common choices it might use: Supabase Auth, Clerk, Auth0, NextAuth — but you don't have to choose; it can.)
 
+## "I put a path in .shipclearignore and ShipClear still reports it"
+
+If the finding is **"Your .env file is checked into git"** or **"A private key file is committed"**, that is deliberate. `.shipclearignore` stops ShipClear pattern-matching a file's contents; it does not stop the checks that go by the file's name, and those two are the findings most likely to end a project badly. A `.env` either is or is not a `.env`, so there is no false positive to silence.
+
+The fix is the one the report gives: `git rm --cached .env`, make sure `.gitignore` covers it, commit, and rotate anything that was in it. The commit guard blocks a staged `.env` or private key for the same reason, whatever your `.shipclearignore` says.
+
+For anything else — a pattern matching the wrong bytes in your own code — `.shipclearignore` works as documented. If it does not, that is a bug worth [reporting](https://github.com/adamtimmerberg/ShipClear/issues/new?template=false_positive.md).
+
 ## "My badge is a broken image"
 
 Your repo is almost certainly private. GitHub doesn't publish badges for private repositories — the badge address returns "not found" to every request, even yours while you're signed in — so there's nothing for the README to draw. Nothing is wrong with your workflow or your gate.

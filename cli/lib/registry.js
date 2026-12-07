@@ -26,10 +26,11 @@ const nameList = (dirs, file) => {
   return `\`${paths.join('`, `')}\` and \`${last}\``;
 };
 
-// Where to run a command, when it is not simply "here".
+// Where to run a command — appended only when that is not simply "here", so
+// the common single-root project keeps the shorter sentence.
 const inEach = (dirs) => (dirs.length === 1 && !dirs[0]
-  ? 'in this folder'
-  : `in ${dirs.length === 1 ? '' : 'each of '}${nameList(dirs, '').replace(/\/`/g, '`')}`);
+  ? ''
+  : ` in ${dirs.length === 1 ? '' : 'each of '}${nameList(dirs, '').replace(/\/`/g, '`')}`);
 
 const NEEDS_GIT = (ctx) =>
   (ctx.inGit ? null : 'this folder is not a git repository yet, so nothing is tracked');
@@ -87,7 +88,7 @@ function dependencySkip(ctx) {
     return {
       reason: `this project uses ${manager} (${nameList(altDirs, found)}), and ShipClear's built-in dependency check reads npm's package-lock.json only — so your dependencies were not checked for known vulnerabilities. (Do not run \`npm install\` to create a package-lock.json here: it would add a second, competing lockfile to a ${manager} project.)`,
       steps: [
-        `Right now, with nothing to install: ${AUDIT_COMMAND[manager]} ${inEach(altDirs)}`,
+        `Right now, with nothing to install: ${AUDIT_COMMAND[manager]}${inEach(altDirs)}`,
         ...OSV_INSTALL,
         THEN_RERUN,
       ],
@@ -96,9 +97,13 @@ function dependencySkip(ctx) {
   const pkgDirs = manifestDirs(ctx, 'package.json');
   if (pkgDirs.length) {
     return {
-      reason: `${nameList(pkgDirs, 'package.json')} ${pkgDirs.length === 1 ? 'has' : 'have'} no package-lock.json next to ${pkgDirs.length === 1 ? 'it' : 'them'}, so your dependencies were not checked for known vulnerabilities.`,
+      // A single root manifest keeps the original sentence: naming the path
+      // only helps when the path is the surprising part.
+      reason: (pkgDirs.length === 1 && !pkgDirs[0])
+        ? 'no package-lock.json, so your dependencies were not checked for known vulnerabilities.'
+        : `${nameList(pkgDirs, 'package.json')} ${pkgDirs.length === 1 ? 'has' : 'have'} no package-lock.json next to ${pkgDirs.length === 1 ? 'it' : 'them'}, so your dependencies were not checked for known vulnerabilities.`,
       steps: [
-        `Create the file npm reads, which also installs your packages: \`npm install\` ${inEach(pkgDirs)}`,
+        `Create the file npm reads, which also installs your packages: \`npm install\`${inEach(pkgDirs)}`,
         'Then run `npx shipclear ship` again — the check runs on its own from then on.',
         '(If a package.json has no "dependencies" section, there is genuinely nothing to check in it.)',
       ],
@@ -109,7 +114,7 @@ function dependencySkip(ctx) {
     return {
       reason: "this looks like a Python project and ShipClear's built-in dependency check is npm-only, so your packages were not checked for known vulnerabilities.",
       steps: [
-        `Right now: \`pip install pip-audit\` then \`pip-audit\` ${inEach(pyDirs)}`,
+        `Right now: \`pip install pip-audit\` then \`pip-audit\`${inEach(pyDirs)}`,
         ...OSV_INSTALL,
         THEN_RERUN,
       ],
@@ -122,7 +127,7 @@ function dependencySkip(ctx) {
     return {
       reason: `ShipClear's built-in dependency check is npm-only, so the packages in ${nameList(otherDirs, manifest)} were not checked for known vulnerabilities.`,
       steps: [
-        `Right now: \`${OTHER_MANIFESTS[manifest]}\` ${inEach(otherDirs)}`,
+        `Right now: \`${OTHER_MANIFESTS[manifest]}\`${inEach(otherDirs)}`,
         ...OSV_INSTALL,
         THEN_RERUN,
       ],
