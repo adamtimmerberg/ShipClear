@@ -1804,6 +1804,61 @@ console.log('\ncheck registry');
     fs.rmSync(r, { recursive: true, force: true });
   }
 
+  // gitleaks walks the working tree, so it sees the live .env — and a secret
+  // in .env is correct placement, not a finding. v1.5.1 reported each one as
+  // a critical, so a correctly-configured project got DO NOT SHIP from the
+  // same report that said, three lines higher, that its .env was not
+  // committed and .gitignore covered it. The remediation told the user to
+  // move the value into .env (already done) and rotate a live credential for
+  // nothing. The mirror of the rule in optional-tools-are-untested-paths.md:
+  // that one pins that an optional tool's findings *reach* the report, this
+  // one pins which of them must not.
+  {
+    // Entropy gitleaks' generic-api-key rule fires on, assembled at runtime.
+    const ENV_SECRET = 'A9f3Kd7Lq2Wz8Xc1Vb5Nm' + '4Jh6Gy0Tr3Us7Ip9Oe';
+
+    const r = emptyRepo('reg-gitleaks-env');
+    fs.writeFileSync(path.join(r, '.gitignore'), '.env\n');
+    fs.writeFileSync(path.join(r, '.env'), `API_KEY=${ENV_SECRET}\n`);
+    const g = runGate(r);
+    const deep = g.checks.find((c) => c.id === 'deep-secret-scan');
+    if (deep.status !== 'skipped') {
+      check('a secret in a git-ignored .env is not a finding',
+        !g.findings.some((f) => f.file === '.env' && f.severity === 'critical'),
+        JSON.stringify(g.findings.filter((f) => f.file === '.env')));
+      check('...so the deeper scan does not flip a correctly-configured repo',
+        verdictOf(g.findings) === 'CLEARED', verdictOf(g.findings));
+      check('...and the gitleaks check itself reports passed, not findings',
+        deep.status === 'passed', JSON.stringify(deep));
+    }
+    fs.rmSync(r, { recursive: true, force: true });
+
+    // The three paths that make the exclusion safe. Each is the reason a
+    // secret in .env can be skipped without losing coverage, so each is
+    // pinned here rather than left to the checks that own them.
+    const t = emptyRepo('reg-gitleaks-env-tracked');
+    fs.writeFileSync(path.join(t, '.env'), `API_KEY=${ENV_SECRET}\n`);
+    execFileSync('git', ['add', '-A', '-f'], { cwd: t, stdio: 'ignore' });
+    const gt = runGate(t);
+    check('a *tracked* .env is still a critical, from committed-env-files',
+      gt.findings.some((f) => f.id === 'env-tracked' && f.file === '.env' && f.severity === 'critical'),
+      JSON.stringify(gt.findings.map((f) => f.id)));
+    check('...and that is the check it is attributed to, not the deeper scan',
+      gt.checks.find((c) => c.id === 'committed-env-files').status === 'findings');
+    fs.rmSync(t, { recursive: true, force: true });
+
+    // isEnvFile excludes templates, so the exclusion must not swallow a real
+    // value left behind in .env.example — the file everyone commits.
+    const x = emptyRepo('reg-gitleaks-env-example');
+    fs.writeFileSync(path.join(x, '.gitignore'), '.env\n');
+    fs.writeFileSync(path.join(x, '.env.example'), `API_KEY=${ENV_SECRET}\n`);
+    const gx = runGate(x);
+    check('a real value in .env.example is still caught',
+      gx.findings.some((f) => f.file === '.env.example'),
+      JSON.stringify(gx.findings.map((f) => `${f.id}@${f.file}`)));
+    fs.rmSync(x, { recursive: true, force: true });
+  }
+
   // A quick scan runs a deliberate subset; saying so is the whole point.
   const q = emptyRepo('reg-quick');
   const quick = runGate(q, { quick: true }).checks;

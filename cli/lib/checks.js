@@ -616,7 +616,21 @@ function runGitleaks(c, out) {
     for (const leak of leaks) {
       const rel = path.relative(root, path.isAbsolute(leak.File) ? leak.File : path.join(root, leak.File))
         .split(path.sep).join('/');
-      if (ignored(rel) || already.has(`${rel}:${leak.StartLine}`)) continue;
+      // The same exclusion codeFiles() applies to our own scan: a secret in
+      // .env is correct placement, not a finding. gitleaks walks the working
+      // tree, so without this it reports every value in a live, git-ignored
+      // .env as a critical and a correctly-configured project gets DO NOT
+      // SHIP — while the report says, three lines higher, that the .env is
+      // not committed and .gitignore covers it. The remediation it printed
+      // ("move it into .env, then rotate the key, because this one is
+      // burned") was unactionable for a finding already in .env and told
+      // people to rotate live credentials for nothing.
+      //
+      // Nothing is lost: a *tracked* .env is its own critical from
+      // committed-env-files, history has its own check, and the pre-commit
+      // hook blocks staging one. isEnvFile excludes templates, so a real
+      // value left in .env.example is still caught here.
+      if (isEnvFile(rel) || ignored(rel) || already.has(`${rel}:${leak.StartLine}`)) continue;
       out.push({
         id: 'secret-in-code',
         severity: 'critical',
