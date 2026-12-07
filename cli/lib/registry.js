@@ -7,8 +7,29 @@
 // the drift test can read it without pulling in the scanner.
 import fs from 'node:fs';
 import path from 'node:path';
+import { findManifestDirs } from './scan.js';
 
-const exists = (root, ...names) => names.find((n) => fs.existsSync(path.join(root, n))) || null;
+// Every branch below used to resolve against ctx.root alone. A project with
+// server/package.json + web/package.json and no root manifest — one of the
+// most common shapes for the apps this tool is for — fell past all of them to
+// "no dependency manifest found in this project, so there is nothing to
+// check", which was false, and was the one skip message that tells the user
+// there is nothing to do rather than handing them a command. So manifests are
+// discovered through the tree, and a reason that names a path says where.
+const manifestDirs = (ctx, ...names) => findManifestDirs(ctx.root, names);
+
+// "package-lock.json" / "server/package-lock.json and web/package-lock.json"
+const nameList = (dirs, file) => {
+  const paths = dirs.map((d) => (d ? `${d}/${file}` : file));
+  if (paths.length === 1) return `\`${paths[0]}\``;
+  const last = paths.pop();
+  return `\`${paths.join('`, `')}\` and \`${last}\``;
+};
+
+// Where to run a command, when it is not simply "here".
+const inEach = (dirs) => (dirs.length === 1 && !dirs[0]
+  ? 'in this folder'
+  : `in ${dirs.length === 1 ? '' : 'each of '}${nameList(dirs, '').replace(/\/`/g, '`')}`);
 
 const NEEDS_GIT = (ctx) =>
   (ctx.inGit ? null : 'this folder is not a git repository yet, so nothing is tracked');
@@ -55,52 +76,59 @@ const AUDIT_COMMAND = {
 
 function dependencySkip(ctx) {
   if (ctx.has('osv-scanner')) return null;
-  if (exists(ctx.root, 'package-lock.json')) return null;
+  // Anywhere in the tree, not just the root: the runner audits each of them.
+  if (manifestDirs(ctx, 'package-lock.json').length) return null;
 
-  const alt = Object.keys(ALT_LOCKFILES).find((f) => fs.existsSync(path.join(ctx.root, f)));
-  if (alt) {
-    const manager = ALT_LOCKFILES[alt];
+  const altDirs = manifestDirs(ctx, ...Object.keys(ALT_LOCKFILES));
+  if (altDirs.length) {
+    const found = Object.keys(ALT_LOCKFILES)
+      .find((f) => altDirs.some((d) => fs.existsSync(path.join(ctx.root, d, f))));
+    const manager = ALT_LOCKFILES[found];
     return {
-      reason: `this project uses ${manager}, and ShipClear's built-in dependency check reads npm's package-lock.json only — so your dependencies were not checked for known vulnerabilities. (Do not run \`npm install\` to create a package-lock.json here: it would add a second, competing lockfile to a ${manager} project.)`,
+      reason: `this project uses ${manager} (${nameList(altDirs, found)}), and ShipClear's built-in dependency check reads npm's package-lock.json only — so your dependencies were not checked for known vulnerabilities. (Do not run \`npm install\` to create a package-lock.json here: it would add a second, competing lockfile to a ${manager} project.)`,
       steps: [
-        `Right now, with nothing to install: ${AUDIT_COMMAND[manager]}`,
+        `Right now, with nothing to install: ${AUDIT_COMMAND[manager]} ${inEach(altDirs)}`,
         ...OSV_INSTALL,
         THEN_RERUN,
       ],
     };
   }
-  if (exists(ctx.root, 'package.json')) {
+  const pkgDirs = manifestDirs(ctx, 'package.json');
+  if (pkgDirs.length) {
     return {
-      reason: 'no package-lock.json, so your dependencies were not checked for known vulnerabilities.',
+      reason: `${nameList(pkgDirs, 'package.json')} ${pkgDirs.length === 1 ? 'has' : 'have'} no package-lock.json next to ${pkgDirs.length === 1 ? 'it' : 'them'}, so your dependencies were not checked for known vulnerabilities.`,
       steps: [
-        'Create the file npm reads, which also installs your packages: `npm install`',
+        `Create the file npm reads, which also installs your packages: \`npm install\` ${inEach(pkgDirs)}`,
         'Then run `npx shipclear ship` again — the check runs on its own from then on.',
-        '(If your package.json has no "dependencies" section, there is genuinely nothing to check.)',
+        '(If a package.json has no "dependencies" section, there is genuinely nothing to check in it.)',
       ],
     };
   }
-  if (PY_MANIFESTS.some((f) => fs.existsSync(path.join(ctx.root, f)))) {
+  const pyDirs = manifestDirs(ctx, ...PY_MANIFESTS);
+  if (pyDirs.length) {
     return {
       reason: "this looks like a Python project and ShipClear's built-in dependency check is npm-only, so your packages were not checked for known vulnerabilities.",
       steps: [
-        'Right now: `pip install pip-audit` then `pip-audit` in this folder',
+        `Right now: \`pip install pip-audit\` then \`pip-audit\` ${inEach(pyDirs)}`,
         ...OSV_INSTALL,
         THEN_RERUN,
       ],
     };
   }
-  const manifest = Object.keys(OTHER_MANIFESTS).find((f) => fs.existsSync(path.join(ctx.root, f)));
-  if (manifest) {
+  const otherDirs = manifestDirs(ctx, ...Object.keys(OTHER_MANIFESTS));
+  if (otherDirs.length) {
+    const manifest = Object.keys(OTHER_MANIFESTS)
+      .find((f) => otherDirs.some((d) => fs.existsSync(path.join(ctx.root, d, f))));
     return {
-      reason: `ShipClear's built-in dependency check is npm-only, so the packages in ${manifest} were not checked for known vulnerabilities.`,
+      reason: `ShipClear's built-in dependency check is npm-only, so the packages in ${nameList(otherDirs, manifest)} were not checked for known vulnerabilities.`,
       steps: [
-        `Right now: \`${OTHER_MANIFESTS[manifest]}\` in this folder`,
+        `Right now: \`${OTHER_MANIFESTS[manifest]}\` ${inEach(otherDirs)}`,
         ...OSV_INSTALL,
         THEN_RERUN,
       ],
     };
   }
-  return 'no dependency manifest found in this project, so there is nothing to check.';
+  return 'no dependency manifest found anywhere in this project, so there is nothing to check.';
 }
 
 /**

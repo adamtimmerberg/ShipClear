@@ -1968,6 +1968,80 @@ console.log('\ncheck registry');
     fs.rmSync(x, { recursive: true, force: true });
   }
 
+  // Every branch of the dependency skip used to resolve against the root
+  // alone. A server/ + web/ project — one of the most common shapes for the
+  // apps this tool is for — has no root manifest, so it fell past all of them
+  // to "no dependency manifest found in this project, so there is nothing to
+  // check." That was false, and it was the most reassuring of all the skip
+  // messages: every other one hands the user a command to run, and this one
+  // told them there was nothing to do. check-registry.md's rule is that a
+  // skipped check must never read as passed; this went further and asserted
+  // there was nothing to look at.
+  {
+    const sub = emptyRepo('reg-dep-subdirs');
+    for (const d of ['server', 'web']) {
+      fs.mkdirSync(path.join(sub, d));
+      fs.writeFileSync(path.join(sub, d, 'package.json'), '{"name":"' + d + '","dependencies":{"x":"^1"}}\n');
+    }
+    const d1 = runGate(sub).checks.find((c) => c.id === 'dependency-vulns');
+    check('a project whose manifests are all in subdirectories is never told there is nothing to check',
+      !/nothing to check/.test(d1.reason || ''), JSON.stringify(d1));
+    if (d1.status === 'skipped') {
+      check('...the skip names the manifests it found instead',
+        /server\/package\.json/.test(d1.reason) && /web\/package\.json/.test(d1.reason), d1.reason);
+      check('...and the command it gives says which folders to run it in',
+        d1.steps.some((x) => /npm install/.test(x) && /server/.test(x) && /web/.test(x)),
+        (d1.steps || []).join(' | '));
+    }
+
+    // With lockfiles present the check must actually run, not stay skipped.
+    for (const d of ['server', 'web']) {
+      fs.writeFileSync(path.join(sub, d, 'package-lock.json'),
+        '{"lockfileVersion":3,"name":"' + d + '","packages":{}}\n');
+    }
+    const d2 = runGate(sub).checks.find((c) => c.id === 'dependency-vulns');
+    check('lockfiles in subdirectories make the check run rather than skip',
+      d2.status !== 'skipped', JSON.stringify(d2));
+    fs.rmSync(sub, { recursive: true, force: true });
+
+    // Mixed: auditing one lockfile must not stand in for the whole project.
+    const mixed = emptyRepo('reg-dep-mixed');
+    fs.mkdirSync(path.join(mixed, 'server'));
+    fs.mkdirSync(path.join(mixed, 'web'));
+    fs.writeFileSync(path.join(mixed, 'server', 'package.json'), '{"name":"server","dependencies":{}}\n');
+    fs.writeFileSync(path.join(mixed, 'server', 'package-lock.json'), '{"lockfileVersion":3,"name":"server","packages":{}}\n');
+    fs.writeFileSync(path.join(mixed, 'web', 'package.json'), '{"name":"web","dependencies":{"x":"^1"}}\n');
+    const gm = runGate(mixed);
+    const dm = gm.checks.find((c) => c.id === 'dependency-vulns');
+    if (dm.status !== 'skipped') {
+      check('a manifest with no lockfile beside it is named, not quietly left out',
+        gm.notes.some((n) => /web\/package\.json/.test(n) && /not checked/.test(n)),
+        JSON.stringify(gm.notes));
+    }
+    fs.rmSync(mixed, { recursive: true, force: true });
+
+    // The fallthrough is still reachable, and still correct when it is true.
+    const bare = emptyRepo('reg-dep-bare');
+    const db = runGate(bare).checks.find((c) => c.id === 'dependency-vulns');
+    if (db.status === 'skipped') {
+      check('a project with genuinely no manifest anywhere still says so',
+        /nothing to check/.test(db.reason), db.reason);
+    }
+    fs.rmSync(bare, { recursive: true, force: true });
+
+    // node_modules holds thousands of package.json files; none of them is the
+    // project's own, and auditing each would turn one check into hundreds of
+    // subprocesses.
+    const nm = emptyRepo('reg-dep-nodemodules');
+    fs.mkdirSync(path.join(nm, 'node_modules', 'left-pad'), { recursive: true });
+    fs.writeFileSync(path.join(nm, 'node_modules', 'left-pad', 'package.json'), '{"name":"left-pad"}\n');
+    fs.writeFileSync(path.join(nm, 'node_modules', 'left-pad', 'package-lock.json'), '{"lockfileVersion":3}\n');
+    const dn = runGate(nm).checks.find((c) => c.id === 'dependency-vulns');
+    check('a manifest inside node_modules is not mistaken for the project\'s own',
+      dn.status === 'skipped' && /nothing to check/.test(dn.reason || ''), JSON.stringify(dn));
+    fs.rmSync(nm, { recursive: true, force: true });
+  }
+
   // A quick scan runs a deliberate subset; saying so is the whole point.
   const q = emptyRepo('reg-quick');
   const quick = runGate(q, { quick: true }).checks;

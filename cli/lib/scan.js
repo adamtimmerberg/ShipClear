@@ -57,6 +57,49 @@ export function walkFiles(root) {
 }
 
 /**
+ * Directories at or under `root` that contain any of `names`, outermost
+ * first. Reuses the walker's skip lists, so the thousands of package.json
+ * files inside node_modules are never mistaken for the project's own.
+ *
+ * Exists because every branch of the dependency check used to resolve
+ * against the root alone, so a `server/` + `web/` project — one of the most
+ * common shapes there is — fell past every branch to "no dependency manifest
+ * found in this project, so there is nothing to check." That sentence was
+ * false, and it was the most reassuring of all the skip messages: every
+ * other one hands the user a command to run.
+ *
+ * Bounded on purpose. A deep tree or a large monorepo would otherwise turn
+ * one check into hundreds of `npm audit` subprocesses.
+ */
+export function findManifestDirs(root, names) {
+  const MAX_DEPTH = 5;
+  const MAX_DIRS = 25;
+  const wanted = new Set(names);
+  const found = [];
+  const walk = (dir, atRoot, depth) => {
+    if (found.length >= MAX_DIRS) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return; // unreadable directory is not a reason to fail the check
+    }
+    if (entries.some((e) => e.isFile() && wanted.has(e.name))) {
+      found.push(path.relative(root, dir).split(path.sep).join('/'));
+    }
+    if (depth >= MAX_DEPTH) return;
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (SKIP_DIRS.has(entry.name)) continue;
+      if (atRoot && ROOT_ONLY_SKIP_DIRS.has(entry.name)) continue;
+      walk(path.join(dir, entry.name), false, depth + 1);
+    }
+  };
+  walk(root, true, 0);
+  return found;
+}
+
+/**
  * Whether a path lies inside a directory the walker skips. Exported so the
  * untracked-file sweep can apply the same rule: a project that hasn't
  * git-ignored node_modules would otherwise hand the gate every vendored file.
