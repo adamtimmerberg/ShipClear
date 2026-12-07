@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { runGate } from '../cli/lib/checks.js';
 import { REGISTRY } from '../cli/lib/registry.js';
 import { applyFixes, resetHistory } from '../cli/lib/fix.js';
-import { verdictOf, renderMarkdown, renderTerminal, VERDICT_TEXT, EXPLAIN, banner, checkLine, checksHeading, tallyLine, nextSteps, DISCLAIMER, SEMANTIC_CHECKS } from '../cli/lib/report.js';
+import { verdictOf, renderMarkdown, renderTerminal, VERDICT_TEXT, EXPLAIN, banner, checkLine, checksHeading, tallyLine, nextSteps, DISCLAIMER, SEMANTIC_CHECKS, SEMANTIC_REPORT_STEP } from '../cli/lib/report.js';
 import { findSecrets, looksPlaceholder, personalPaths } from '../cli/lib/patterns.js';
 import { githubSlug, badgeMarkdown, withBadge, workflowYaml, installBadge, WORKFLOW_REL, MIN_CLI_VERSION, defaultBranch, badgeBranchIn } from '../cli/lib/badge.js';
 import { runProbe, normalizeBase } from '../cli/lib/probe.js';
@@ -2127,8 +2127,20 @@ console.log('\nship report output');
   const cleared = render('CLEARED');
   check('a clear verdict says there is work still to do', cleared.includes('CLEARED TO SHIP — with work still to do'));
   check('...and names what the automated checks cannot see', /whether every route checks who you are/.test(cleared));
-  check('...and counts the outstanding semantic checks from the list itself',
-    cleared.includes(`${SEMANTIC_CHECKS.length} checks are still outstanding`));
+  check('...and counts the outstanding semantic questions from the list itself',
+    cleared.includes(`${SEMANTIC_CHECKS.length} security questions remain`), cleared);
+  // "15 checks are still outstanding" sat ten lines under "25 of 25 checks
+  // ran", so the honest reading was that 15 had been skipped. A user asked
+  // which ones. The word must not be reused for the semantic list.
+  check('...and does not call them checks, which would collide with the gate\'s own tally',
+    !/\d+ checks are still outstanding/.test(cleared) && !/checks are still outstanding/.test(cleared),
+    cleared);
+  // The old text said "listed at the end of SHIP-REPORT.md" while the
+  // next-steps block and the disclaimer came after them. A position is a
+  // claim about a file nothing was checking; a heading is greppable.
+  check('...and points at the checklist by its heading, not by a position',
+    cleared.includes('"Semantic checks" list in SHIP-REPORT.md')
+    && !/at the end of SHIP-REPORT\.md/.test(cleared), cleared);
   check('...and still offers the badge', cleared.includes('shipclear badge'));
 
   for (const verdict of ['CLEARED', 'SHIP_WITH_FIXES', 'DO_NOT_SHIP']) {
@@ -2248,6 +2260,25 @@ console.log('\nship report output');
   check('the report carries the full disclaimer', /not a substitute for review by a qualified security professional/.test(md));
   check('the semantic checklist comes from the shared list',
     SEMANTIC_CHECKS.every((item) => md.includes(`- [ ] ${item}`)));
+  // The number the user is told remains must equal the number of things the
+  // report actually lists. Counting the report-merge instruction made the
+  // headline say 15 over a list of 14 security questions and one
+  // bookkeeping step.
+  check('the report lists exactly as many checkboxes as the headline counts',
+    (md.match(/^- \[ \] /gm) || []).length === SEMANTIC_CHECKS.length,
+    `${(md.match(/^- \[ \] /gm) || []).length} boxes vs ${SEMANTIC_CHECKS.length} counted`);
+  check('...and the report-merge step is present but not one of them',
+    md.includes(SEMANTIC_REPORT_STEP) && !md.includes(`- [ ] ${SEMANTIC_REPORT_STEP}`));
+  // The regression test for the bug class, not just the bug: the next-steps
+  // text names a heading, so that heading has to exist, and the checklist has
+  // to be the last section before the disclaimer so "at the end" is also true
+  // for anyone who scrolls rather than greps.
+  check('the heading the next steps name actually exists in the report',
+    md.includes('## Semantic checks — for your AI assistant'));
+  check('the checklist is the last section before the disclaimer',
+    md.lastIndexOf('## Semantic checks') > md.lastIndexOf('## What to do next')
+    && md.lastIndexOf('## Semantic checks') < md.lastIndexOf('---'),
+    (md.match(/^## .*$/gm) || []).join(' | '));
 }
 
 // --- the docs may not claim a number the code does not report ---

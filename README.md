@@ -33,7 +33,7 @@ npx shipclear ship
 That runs the full gate and gives you a verdict:
 
 ```
-  ShipClear v1.6.0 — ship report
+  ShipClear v1.6.1 — ship report
   MIT · runs on your machine · nothing is uploaded
 
   Running 25 checks:
@@ -150,7 +150,7 @@ The dependency check reads npm's `package-lock.json`, and finds it wherever it l
 
 Detection is tuned against real-world starter repos, with a false-positive regression test for every fix. And if you have `gitleaks` or `osv-scanner` installed, ShipClear automatically uses them for extra depth — it just never *requires* them.
 
-Plus a 15-point semantic checklist your AI assistant runs — the checks a regex can't do: auth **and ownership** on every route, database rules, client-side leakage, injection/XSS/uploads, server-side trust (prices, roles, webhook signatures), session hygiene and rate limiting, debug surface, an AI-surface review for apps that call LLMs themselves (prompt injection, unvalidated model output, overprivileged tools), and — confirmed by asking, not by reading config — whether your live credentials differ from the published ones, whether anything can list your buckets, whether a proxy route exposes a backing service, whether user-supplied URLs are fetched safely, and whether your HTML responses carry the headers your API does.
+Plus a 14-point semantic checklist your AI assistant runs — the checks a regex can't do: auth **and ownership** on every route, database rules, client-side leakage, injection/XSS/uploads, server-side trust (prices, roles, webhook signatures), session hygiene and rate limiting, debug surface, an AI-surface review for apps that call LLMs themselves (prompt injection, unvalidated model output, overprivileged tools), and — confirmed by asking, not by reading config — whether your live credentials differ from the published ones, whether anything can list your buckets, whether a proxy route exposes a backing service, whether user-supplied URLs are fetched safely, and whether your HTML responses carry the headers your API does.
 
 ## The badge can't lie
 

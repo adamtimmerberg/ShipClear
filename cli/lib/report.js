@@ -230,6 +230,13 @@ export const CLEARED_SCOPE = [
 // The checks that need code understanding rather than pattern matching. One
 // list, used by the markdown report and counted by the next-steps text, so
 // the number is never written down twice.
+//
+// Only things to *verify* belong here, because the length of this array is
+// the number the user is told remains. "Append your findings and restate the
+// verdict" is an instruction to whatever works through the list, not an
+// outstanding security question, and counting it made the headline say 15
+// when 14 was the honest answer. It lives in SEMANTIC_REPORT_STEP below and
+// renders after the list rather than inside it.
 export const SEMANTIC_CHECKS = [
   '**Hidden accounts:** no route, seed, or conditional grants access via a fixed credential or magic string — including ones the AI created during development.',
   '**Auth and ownership:** every endpoint either requires authentication or is intentionally public; every resource access verifies the resource belongs to the requester (an ID alone is never enough).',
@@ -245,8 +252,13 @@ export const SEMANTIC_CHECKS = [
   '**Proxy and ingress:** no public route forwards wholesale into a backing service (database, object store, queue, admin UI); routes are narrowed to the paths actually needed.',
   '**Outbound fetches:** if the server fetches URLs supplied by users (import-from-URL, link previews, webhooks, avatars), internal and cloud-metadata addresses are refused — and re-checked after every redirect.',
   '**Header coverage:** security headers apply to the responses that serve HTML, not only to the API.',
-  '**Verdict update:** append any semantic findings here and restate the verdict (a critical one means DO NOT SHIP).',
 ];
+
+// What to do once the list above is worked through. Deliberately not a
+// checkbox in that list: it is bookkeeping, and the list's length is a
+// promise to the user about how much security work is left.
+export const SEMANTIC_REPORT_STEP =
+  '**When you have worked through the list:** append any findings above in the same *What / Why / Fix* format and restate the verdict here — a semantic critical means DO NOT SHIP.';
 
 // The guardrail lives *inside* the quoted prompt, not above it. People copy
 // the quoted text and nothing else, and the prompt may well be pasted into a
@@ -277,10 +289,21 @@ export function nextSteps(verdict, { quick = false, rule = true } = {}) {
     return lines;
   }
   if (verdict === 'CLEARED') {
-    lines.push(`   1. ${SEMANTIC_CHECKS.length} checks are still outstanding — the ones that need something able`);
-    lines.push('      to read your code. They are listed at the end of SHIP-REPORT.md. Ask your');
-    lines.push('      AI assistant to work through them, or a developer friend. No AI at all?');
-    lines.push('      Paste that list and your code into any free AI chat.');
+    // Not "checks". The tally ten lines above says "25 of 25 checks ran", and
+    // calling these checks too made the honest reading "15 of them did not" —
+    // reintroducing, one screen below it, the exact ran/skipped/passed
+    // confusion the check registry exists to remove. A user asked which 15
+    // had been skipped; none had.
+    //
+    // And the pointer names the heading rather than a position. "At the end of
+    // SHIP-REPORT.md" was false — the next-steps block and the disclaimer come
+    // after the checklist — so anyone who scrolled to the bottom found a
+    // repeat of this very text and concluded the report held nothing more.
+    // A heading survives reordering; a position does not.
+    lines.push(`   1. ${SEMANTIC_CHECKS.length} security questions remain — the ones that need something able to`);
+    lines.push('      read your code. They are the "Semantic checks" list in SHIP-REPORT.md.');
+    lines.push('      Ask your AI assistant to work through them, or a developer friend.');
+    lines.push('      No AI at all? Paste that list and your code into any free AI chat.');
     lines.push(`   2. Put an honest badge in your README: ${BADGE_NEXT_STEP}`);
     lines.push('      (It re-runs this gate on GitHub for every push, so it turns red if a');
     lines.push('       commit lands that ShipClear would not clear.)');
@@ -689,16 +712,6 @@ export function renderMarkdown({ findings, notes, verdict, fixes = [], version, 
     out.push('## Notes');
     for (const note of notes) out.push(`- ${note}`);
   }
-  if (semanticSection) {
-    out.push('');
-    out.push('## Semantic checks — for your AI assistant');
-    out.push('');
-    out.push('The scan above catches everything a pattern can catch. These need code understanding — ask your AI assistant to work through them (the ShipClear adapters do this automatically):');
-    out.push('');
-    for (const item of SEMANTIC_CHECKS) out.push(`- [ ] ${item}`);
-    out.push('');
-    out.push("Running ShipClear without an AI coding tool? Paste this checklist and your code into any AI chat (ChatGPT, Claude.ai, Gemini — even a free one) and ask it to work through the list — or ask a developer friend. These checks matter, but they need something that can read your code to answer them.");
-  }
   out.push('');
   out.push('## What to do next');
   out.push('');
@@ -707,6 +720,22 @@ export function renderMarkdown({ findings, notes, verdict, fixes = [], version, 
   // rule:false — the markdown already has its own heading, and the terminal's
   // separator rules would render as stray box-drawing characters in it.
   for (const line of nextSteps(verdict, { rule: false }).slice(1)) out.push(line.replace(/^\s{3}/, '').trimEnd());
+  // The checklist goes after the next steps that point at it, so it is the
+  // last thing in the report and the last thing a reader meets. It used to
+  // sit above them, which left "listed at the end of SHIP-REPORT.md" naming
+  // a place where the only thing to find was that sentence again.
+  if (semanticSection) {
+    out.push('');
+    out.push('## Semantic checks — for your AI assistant');
+    out.push('');
+    out.push('The scan above catches everything a pattern can catch. These need code understanding — ask your AI assistant to work through them (the ShipClear adapters do this automatically):');
+    out.push('');
+    for (const item of SEMANTIC_CHECKS) out.push(`- [ ] ${item}`);
+    out.push('');
+    out.push(SEMANTIC_REPORT_STEP);
+    out.push('');
+    out.push("Running ShipClear without an AI coding tool? Paste this checklist and your code into any AI chat (ChatGPT, Claude.ai, Gemini — even a free one) and ask it to work through the list — or ask a developer friend. These checks matter, but they need something that can read your code to answer them.");
+  }
   out.push('');
   out.push('---');
   out.push('');

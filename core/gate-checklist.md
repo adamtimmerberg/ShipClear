@@ -48,7 +48,9 @@ This is the full specification of what `shipclear ship` verifies (deterministic 
 12. **Proxy and ingress:** no public route forwards wholesale into a backing service (database, object store, queue, admin UI); routes are narrowed to the paths actually needed.
 13. **Outbound fetches:** if the server fetches URLs supplied by users (import-from-URL, link previews, webhooks, avatars), internal and cloud-metadata addresses are refused — and re-checked after every redirect.
 14. **Header coverage:** security headers apply to the responses that serve HTML, not only to the API.
-15. **Report merge:** append semantic findings to `SHIP-REPORT.md` in the same *What / Why / Fix* format, then restate the final verdict — a semantic critical downgrades the overall verdict to DO NOT SHIP.
+**Then, once the fourteen above are worked through — report merge:** append semantic findings to `SHIP-REPORT.md` in the same *What / Why / Fix* format, then restate the final verdict — a semantic critical downgrades the overall verdict to DO NOT SHIP.
+
+This step is deliberately outside the numbered list. The list's length is the number the CLI tells the user is still outstanding, and bookkeeping is not an outstanding security question — counting it made `shipclear ship` report 15 when 14 was the honest answer. Keep these fourteen in sync with `SEMANTIC_CHECKS` in `cli/lib/report.js`; nothing checks it for you.
 
 ## Verdict rules
 
