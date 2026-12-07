@@ -2042,6 +2042,38 @@ console.log('\ncheck registry');
     fs.rmSync(nm, { recursive: true, force: true });
   }
 
+  // gitleaks was invoked with an absolute source dir, so it reported File as
+  // an absolute path. ShipClear handled that fine internally — but a user's
+  // own .gitleaks.toml allowlist is anchored against a repo-relative path,
+  // the way gitleaks' own docs describe, so the obvious config never matched
+  // and nothing said so: the config looked right and the gate stayed red.
+  // Same class as optional-tools-are-untested-paths — the optional tool's
+  // *configuration* surface is a path nothing exercised.
+  {
+    const SECRET = 'A9f3Kd7Lq2Wz8Xc1Vb5Nm' + '4Jh6Gy0Tr3Us7Ip9Oe';
+    const r = emptyRepo('reg-gitleaks-config');
+    fs.writeFileSync(path.join(r, 'notes.txt'), `API_KEY=${SECRET}\n`);
+    const g0 = runGate(r);
+    const deep0 = g0.checks.find((c) => c.id === 'deep-secret-scan');
+    if (deep0.status !== 'skipped') {
+      check('gitleaks reports a repo-relative path, so findings are attributed to it',
+        g0.findings.some((f) => f.file === 'notes.txt'),
+        JSON.stringify(g0.findings.map((f) => f.file)));
+
+      // The allowlist a user would actually write, straight from the docs.
+      // Triple-quoted TOML literal, assembled so this file holds no stray
+      // delimiter run.
+      const Q = "'".repeat(3);
+      fs.writeFileSync(path.join(r, '.gitleaks.toml'),
+        `[extend]\nuseDefault = true\n\n[[allowlists]]\npaths = [${Q}^notes\\.txt$${Q}]\n`);
+      const g1 = runGate(r);
+      check("a user's own .gitleaks.toml path allowlist actually applies",
+        !g1.findings.some((f) => f.file === 'notes.txt' && /gitleaks/.test(f.detail || '')),
+        JSON.stringify(g1.findings.map((f) => `${f.file}: ${f.detail}`)));
+    }
+    fs.rmSync(r, { recursive: true, force: true });
+  }
+
   // A quick scan runs a deliberate subset; saying so is the whole point.
   const q = emptyRepo('reg-quick');
   const quick = runGate(q, { quick: true }).checks;

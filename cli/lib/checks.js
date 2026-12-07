@@ -650,9 +650,22 @@ const GITLEAKS_UNUSABLE =
 function runGitleaks(c, out) {
   const { root, ignored } = c;
   const reportPath = path.join(os.tmpdir(), `shipclear-gitleaks-${process.pid}.json`);
+  // '.' rather than `root`, with cwd already root. Given an absolute source
+  // dir, gitleaks reports File as an absolute path — and a user's own
+  // .gitleaks.toml allowlist is anchored against a repo-relative one, the
+  // way gitleaks' own docs describe. So the obvious config
+  //
+  //   [[allowlists]]
+  //   paths = ['''^\.env$''']
+  //
+  // silently never matched under ShipClear, while `gitleaks dir .` in the
+  // same repo with the same file honoured it. Nothing reported that the
+  // allowlist had not applied; the gate just stayed red. The relative
+  // handling below tolerates either form, so this only changes what the
+  // user's own config sees.
   const attempts = [
-    ['dir', root, '--no-banner', '--exit-code', '0', '--report-format', 'json', '--report-path', reportPath],
-    ['detect', '--source', root, '--no-git', '--no-banner', '--exit-code', '0', '--report-format', 'json', '--report-path', reportPath],
+    ['dir', '.', '--no-banner', '--exit-code', '0', '--report-format', 'json', '--report-path', reportPath],
+    ['detect', '--source', '.', '--no-git', '--no-banner', '--exit-code', '0', '--report-format', 'json', '--report-path', reportPath],
   ];
   try {
     let ran = false;
