@@ -559,7 +559,11 @@ const RUNNERS = {
     // if some could, say which were missed rather than letting the rest
     // stand in for the whole project.
     if (!audit.audited) {
-      c.skip('`npm audit` could not run — you are offline, or npm is unavailable');
+      // Say what actually went wrong. "You are offline" was a guess, and on
+      // Windows it was the wrong guess on machines where npm worked fine —
+      // which cost a CI cycle to discover because the real error was never
+      // printed anywhere.
+      c.skip(`\`npm audit\` could not run, so your dependencies were not checked: ${audit.errors[0] || 'npm is unavailable, or you are offline'}`);
       return out;
     }
     // One finding per vulnerable package. The old version pushed a single
@@ -600,7 +604,7 @@ const RUNNERS = {
     // "no fixes to apply" here would be the false all-clear in miniature:
     // the check did not run, and must say so.
     if (!audit.audited) {
-      c.skip('`npm audit` could not run — you are offline, or npm is unavailable — so whether fixes are available is unknown');
+      c.skip(`\`npm audit\` could not run, so whether fixes are available is unknown: ${audit.errors[0] || 'npm is unavailable, or you are offline'}`);
       return out;
     }
     const fixable = audit.vulns.filter((v) => v.fixClass !== FIX_NONE);
@@ -752,13 +756,14 @@ function dependencyAudit(c) {
   const lockDirs = findManifestDirs(c.root, ['package-lock.json']);
   const vulns = [];
   const unreadable = [];
+  const errors = [];
   let audited = 0;
   for (const dir of lockDirs) {
     const res = auditDir(c.root, dir);
     if (res.ok) { audited++; vulns.push(...res.vulns); }
-    else unreadable.push(res.lockfile);
+    else { unreadable.push(res.lockfile); if (res.error) errors.push(res.error); }
   }
-  c.auditCache = { lockDirs, vulns, unreadable, audited };
+  c.auditCache = { lockDirs, vulns, unreadable, errors, audited };
   return c.auditCache;
 }
 

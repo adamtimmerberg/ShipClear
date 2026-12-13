@@ -26,6 +26,11 @@ import { execFileSync } from 'node:child_process';
 // been bitten once by Windows shell differences
 // (gotchas/windows-guard-rewrite.md).
 const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+// And a .cmd needs `shell` set, which is precisely what the Node change
+// requires — naming the file alone still throws EINVAL. The arguments here are
+// all literals, so nothing user-supplied reaches a command line; `cwd` travels
+// as an option rather than an argument, so a path with spaces is unaffected.
+const NPM_SHELL = process.platform === 'win32';
 
 // npm's severity words are not ShipClear's, and mapping them one-to-one
 // would wreck the verdict's meaning in both directions.
@@ -229,7 +234,7 @@ function dryRunFixable(dirAbs, timeout) {
   try {
     json = execFileSync(NPM, ['audit', 'fix', '--dry-run', '--json'], {
       cwd: dirAbs, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout,
-      maxBuffer: 32 * 1024 * 1024,
+      maxBuffer: 32 * 1024 * 1024, shell: NPM_SHELL,
     });
   } catch (err) {
     json = err.stdout;
@@ -327,20 +332,25 @@ export function auditDir(root, dir, { timeout = 60000 } = {}) {
   const dirAbs = path.join(root, dir);
   const lockfile = dir ? `${dir}/package-lock.json` : 'package-lock.json';
   let json;
+  let spawnError = null;
   try {
     json = execFileSync(NPM, ['audit', '--json'], {
       cwd: dirAbs, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout,
       // A huge tree's audit JSON can exceed Node's 1 MB default and get
       // truncated, which parses as a syntax error and reads as "offline".
-      maxBuffer: 32 * 1024 * 1024,
+      maxBuffer: 32 * 1024 * 1024, shell: NPM_SHELL,
     });
   } catch (err) {
     // `npm audit` exits non-zero *because* vulnerabilities exist — the JSON
     // is still on stdout. Distinguishing that from a real failure is only
     // possible by trying to parse it (see gotchas/small-traps.md).
     json = err.stdout;
+    // Kept so a genuine spawn failure can say what it was. "You are offline"
+    // is a guess, and it was the wrong guess on Windows for a machine where
+    // npm worked fine.
+    spawnError = `npm could not be run (${err.code || err.message})`;
   }
-  if (!json) return { ok: false, error: 'npm produced no output', lockfile };
+  if (!json) return { ok: false, error: spawnError || 'npm produced no output', lockfile };
   try {
     const index = lockfileIndex(dirAbs);
     // Classify once with no dry-run data to see whether any fix exists at

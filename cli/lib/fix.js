@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 // See cli/lib/audit.js: `npm` is `npm.cmd` on Windows, which Node will not
 // spawn without a shell since 20.12.
 const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const NPM_SHELL = process.platform === 'win32';
 import { hasRemote, branchNames, hasStash, hasIdentity, run as git } from './git.js';
 import { auditDir, vulnKey, FIX_IN_RANGE, FIX_BREAKING, FIX_PINNED } from './audit.js';
 
@@ -206,7 +207,7 @@ export function fixDependencies(root, lockDirs, { force = false, timeout = 30000
     try {
       execFileSync(NPM, args, {
         cwd: path.join(root, dir), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout,
-        maxBuffer: 32 * 1024 * 1024,
+        maxBuffer: 32 * 1024 * 1024, shell: NPM_SHELL,
       });
     } catch (err) {
       // Non-zero here means "could not fix everything", not "did nothing".

@@ -2616,16 +2616,23 @@ console.log('\nstaged dependency fix (needs npm + network)');
   // covered by the parser tests, which need no network.
   const dir = emptyRepo('dep-staged');
   let built = false;
+  let buildError = '';
   try {
-    // `npm` is `npm.cmd` on Windows and Node will not spawn a .cmd without a
-    // shell since 20.12 — the same trap cli/lib/audit.js names.
+    // `npm` is `npm.cmd` on Windows, which Node will not spawn without a shell
+    // since 20.12 — the same trap cli/lib/audit.js names.
     execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
       ['install', 'tar-fs@2.1.1', '--package-lock-only', '--no-audit', '--no-fund'],
-      { cwd: dir, stdio: 'ignore', timeout: 120000 });
+      { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 120000,
+        shell: process.platform === 'win32' });
     const pkg = path.join(dir, 'package.json');
     fs.writeFileSync(pkg, fs.readFileSync(pkg, 'utf8').replace('"tar-fs": "2.1.1"', '"tar-fs": "^2.1.1"'));
     built = fs.existsSync(path.join(dir, 'package-lock.json'));
-  } catch { built = false; }
+  } catch (err) {
+    built = false;
+    // Printed, because the first time this failed in CI the reason was
+    // nowhere in the log and it cost a round trip to find out.
+    buildError = `${err.code || ''} ${String(err.stderr || err.message).slice(0, 300)}`.trim();
+  }
 
   const vulnsOf = (d) => runGate(d).findings.filter((f) => f.id === 'dependency-vulns' && f.vuln).map((f) => f.vuln);
 
@@ -2636,7 +2643,7 @@ console.log('\nstaged dependency fix (needs npm + network)');
     // not running is itself the failure.
     if (process.env.CI) {
       check('the staged-fix fixture builds in CI, so this path is not shipping unrun', false,
-        `npm could not build a vulnerable fixture (built=${built})`);
+        `npm could not build a vulnerable fixture (built=${built}): ${buildError || 'no error reported; npm ran but produced no lockfile'}`);
     } else {
       console.log('  – skipped: npm could not build a vulnerable fixture here (offline?)');
     }
