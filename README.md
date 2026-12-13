@@ -33,16 +33,17 @@ npx shipclear ship
 That runs the full gate and gives you a verdict:
 
 ```
-  ShipClear v1.6.1 — ship report
+  ShipClear v1.7.0 — ship report
   MIT · runs on your machine · nothing is uploaded
 
-  Running 25 checks:
+  Running 26 checks:
   [✗] Logins hardcoded in your code — 1 to look at
   [✗] Secrets written in your code — 1 to look at
   [✓] Secrets anywhere in your git history
   …
   [–] Deeper secret scan (gitleaks)
   [–] Known-vulnerable dependencies
+  [–] Dependency fixes you have not applied
 
   🛑 CRITICAL  A secret key is written directly in your code
       where: server.js:1 — OpenAI API key: `sk-FAKE0…`
@@ -56,7 +57,7 @@ That runs the full gate and gives you a verdict:
    ✔ Added `.env` protection to .gitignore (created it if missing), and kept
      SHIP-REPORT.md out of git too.
 
-  23 of 25 checks ran · 2 skipped
+  23 of 26 checks ran · 3 skipped
   🛑 DO NOT SHIP — fix the critical findings first.
 
   Not checked here:
@@ -67,6 +68,9 @@ That runs the full gate and gives you a verdict:
        `npm install`
        Then run `npx shipclear ship` again — the check runs on its own from
        then on.
+   – Dependency fixes you have not applied: there is no package-lock.json, so
+     npm has no remediation data to read and ShipClear cannot tell which
+     upgrades are safe to apply.
 
   +-------------------+
   |  WHAT TO DO NEXT  |
@@ -78,8 +82,8 @@ That runs the full gate and gives you a verdict:
 
         "Read SHIP-REPORT.md in this project and fix every finding, the critical
          ones first. Don't rewrite git history, and don't run any shipclear command
-         with --fix-history or --probe — tell me if a finding needs one and I'll
-         run it myself."
+         with --fix-history, --probe, or --fix-deps=force — tell me if a finding
+         needs one and I'll run it myself."
 
    3. Run `npx shipclear ship` again, and keep going until the verdict changes.
 
@@ -121,7 +125,7 @@ Most tools scan your app *after* you've made the mistake. ShipClear rides along 
 |---|---|
 | 🧠 **Prevention** | Rules for your AI assistant so secrets never get hardcoded in the first place — `.env` from the first line of code, no test accounts, no real data in the repo. |
 | 🚫 **Enforcement** | A git commit guard (`shipclear setup`) that blocks any commit containing secrets, a `.env` file, or a private key file — the last two by name, so a binary key it cannot read inside is still stopped. Deterministic — it isn't the AI deciding to be careful. (If the scanner itself can't run — you're offline, say — it lets the commit through with a warning rather than blocking your work; it fails safe, not stuck.) |
-| ✅ **The gate** | `shipclear ship`: 25 deterministic checks — across your code, your git history, *and* the config you deploy with (`.env`, docker-compose, proxy routes, bucket policies) — plus a semantic checklist for your AI, ending in one verdict — cleared to ship, or not. It prints every check as it runs, and says plainly which ones it could **not** run here and why, because "all checks passed" on a project whose dependencies were never looked at is the false all-clear this tool exists to prevent. Found a secret in old commits? `shipclear ship --fix-history` erases that history safely (never-pushed repos only; it refuses if it would lose anything). |
+| ✅ **The gate** | `shipclear ship`: 26 deterministic checks — across your code, your git history, *and* the config you deploy with (`.env`, docker-compose, proxy routes, bucket policies) — plus a semantic checklist for your AI, ending in one verdict — cleared to ship, or not. It prints every check as it runs, and says plainly which ones it could **not** run here and why, because "all checks passed" on a project whose dependencies were never looked at is the false all-clear this tool exists to prevent. Found a secret in old commits? `shipclear ship --fix-history` erases that history safely (never-pushed repos only; it refuses if it would lose anything). |
 
 ## Works with every AI coding tool
 
@@ -140,13 +144,22 @@ Full walkthroughs: [docs/quickstart.md](docs/quickstart.md). Stuck on anything? 
 
 ## What the gate checks
 
-**In your code and git history:** secrets in your code **and in every past commit** (deleting a key doesn't un-leak it) · and in the files you haven't committed yet — the gate judges what your next `git add -A` would include, not only what git already has, because "build it, check it, then commit and push" is the order people actually work in · committed `.env` and private key files · real-looking values in `.env.example` · `.gitignore` coverage · personal data (emails, SSNs) in tracked data files · hardcoded login accounts · known-vulnerable dependencies · debug mode left on · certificate checking switched off · your local paths and AI-session artifacts leaking into the repo.
+**In your code and git history:** secrets in your code **and in every past commit** (deleting a key doesn't un-leak it) · and in the files you haven't committed yet — the gate judges what your next `git add -A` would include, not only what git already has, because "build it, check it, then commit and push" is the order people actually work in · committed `.env` and private key files · real-looking values in `.env.example` · `.gitignore` coverage · personal data (emails, SSNs) in tracked data files · hardcoded login accounts · known-vulnerable dependencies, named package by package with the fix for each · debug mode left on · certificate checking switched off · your local paths and AI-session artifacts leaking into the repo.
 
 **In the config you deploy with** — the part that is still risky when the code is clean: a password that is still your `.env.example`'s value or the service's documented default (`minioadmin`, `postgres`, `change-me…`) · a missing variable that silently falls back to a known one (`${POSTGRES_PASSWORD:-dev-password}`) · storage anyone can read **or list** · a public route that forwards straight into your database, queue or object store · `/metrics`, `/actuator/env` and friends with no login · security headers set on your API but not on the pages a browser loads · a server that will fetch any web address a user hands it.
 
 Provider keys covered: AWS, Anthropic, OpenAI, OpenRouter, Groq, xAI, Hugging Face, Stripe, GitHub, Google, Slack, SendGrid, npm, DigitalOcean, Azure, private keys, database URLs with real passwords — and Supabase JWTs done right: service-role keys are flagged, anon keys (public by design) are left alone.
 
 The dependency check reads npm's `package-lock.json`, and finds it wherever it lives — a `server/` + `web/` project with no manifest at the top level is audited in both, with each finding attributed to its own folder. If your project uses pnpm, yarn, bun, or isn't JavaScript at all, ShipClear says so rather than reporting a pass it didn't earn, and tells you how to check — your package manager's own audit, or `osv-scanner`, which it then uses automatically for every ecosystem.
+
+**Vulnerable dependencies, and fixing them.** `SHIP-REPORT.md` gets a **Dependencies** section listing every vulnerable package by name — installed version, severity, the advisory with a link you can open, and the version that fixes it — grouped by what you can actually do about it:
+
+- **Fixable right now, safely.** The upgrade stays inside the version ranges your project already allows, so it cannot change how any package is used. `ship` offers to apply these when there is a terminal to ask in; pressing Enter accepts.
+- **Needs a major version bump.** It may require changes to your own code, so ShipClear never applies it unless you ask (`--fix-deps=force`). The report hands you a paste-ready prompt that asks your AI assistant to do the upgrade *and* update your call sites.
+- **Blocked by a version pin in your own `package.json`.** A small upgrade that `npm audit fix` refuses only because you asked for an exact version. `--fix-deps=force` takes it; keeping the pin and accepting the risk knowingly is also a real answer.
+- **No fix published yet.** Nothing to upgrade to. These keep appearing on every run until a fix exists or the package is gone — deliberately: there is no acceptance file, because a tool whose worst failure is a false all-clear should not ship a mechanism for making findings disappear.
+
+Nothing is upgraded behind your back. With no terminal — a CI job, or an AI assistant running the gate as a tool — `ship` changes nothing and prints the flags instead, and the adapters tell your AI it may run the safe stage but never the forced one.
 
 Detection is tuned against real-world starter repos, with a false-positive regression test for every fix. And if you have `gitleaks` or `osv-scanner` installed, ShipClear automatically uses them for extra depth — it just never *requires* them.
 

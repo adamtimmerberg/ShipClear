@@ -136,6 +136,38 @@ function dependencySkip(ctx) {
   return 'no dependency manifest found anywhere in this project, so there is nothing to check.';
 }
 
+// The remediation half of the dependency story. It needs npm's own fix
+// data, which only `npm audit` produces — so unlike the check above, having
+// osv-scanner installed does not stand in for it.
+function dependencyFixSkip(ctx) {
+  if (manifestDirs(ctx, 'package-lock.json').length) return null;
+
+  const altDirs = manifestDirs(ctx, ...Object.keys(ALT_LOCKFILES));
+  if (altDirs.length) {
+    const found = Object.keys(ALT_LOCKFILES)
+      .find((f) => altDirs.some((d) => fs.existsSync(path.join(ctx.root, d, f))));
+    const manager = ALT_LOCKFILES[found];
+    return {
+      reason: `this project uses ${manager}, and ShipClear reads npm's remediation data (\`npm audit\`) to work out which upgrades are safe — so it cannot offer to apply them here. (Do not run \`npm install\` to create a package-lock.json: it would add a second, competing lockfile to a ${manager} project.)`,
+      steps: [
+        `See what ${manager} can fix: ${AUDIT_COMMAND[manager]}${inEach(altDirs)}`,
+        `Then upgrade with ${manager}'s own command, and re-test your app before you ship.`,
+      ],
+    };
+  }
+  const pkgDirs = manifestDirs(ctx, 'package.json');
+  if (pkgDirs.length) {
+    return {
+      reason: 'there is no package-lock.json, so npm has no remediation data to read and ShipClear cannot tell which upgrades are safe to apply.',
+      steps: [
+        `Create the file npm reads, which also installs your packages: \`npm install\`${inEach(pkgDirs)}`,
+        THEN_RERUN,
+      ],
+    };
+  }
+  return 'no npm project found here, so there are no npm dependency fixes to apply.';
+}
+
 /**
  * One entry per check.
  *   id     — stable key; also the key of its runner in checks.js
@@ -203,6 +235,12 @@ export const REGISTRY = [
     label: 'Known-vulnerable dependencies',
     emits: ['dependency-vulns'],
     skip: dependencySkip,
+  },
+  {
+    id: 'dependency-fixes-available',
+    label: 'Dependency fixes you have not applied',
+    emits: ['dependency-fix-available'],
+    skip: dependencyFixSkip,
   },
 ];
 

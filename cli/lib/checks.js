@@ -11,6 +11,7 @@ import { loadIgnore } from './ignore.js';
 import { runInfraChecks, infraContext, INFRA_RUNNERS } from './infra.js';
 import { REGISTRY, QUICK_SKIP_REASON } from './registry.js';
 import { walkFiles, isTextCandidate, isSkippedPath, readFileSafe, findManifestDirs } from './scan.js';
+import { auditDir, FIX_NONE, FIX_IN_RANGE, FIX_BREAKING, FIX_PINNED } from './audit.js';
 import { isGitRepo, hasCommits, hasRemote, branchNames, trackedFiles, untrackedFiles, historyAddedLines } from './git.js';
 
 const ENV_FILE = /^\.env(?:\..+)?$/;
@@ -548,60 +549,79 @@ const RUNNERS = {
     // has no root manifest at all, and auditing only the root meant those
     // projects got zero dependency coverage — under a skip message saying
     // there was nothing to check.
-    const lockDirs = findManifestDirs(c.root, ['package-lock.json']);
-    if (!lockDirs.length) {
+    const audit = dependencyAudit(c);
+    if (!audit.lockDirs.length) {
       c.skip('osv-scanner is installed but could not run, and there is no package-lock.json to fall back on');
       return out;
-    }
-    let audited = 0;
-    const unreadable = [];
-    for (const dir of lockDirs) {
-      const rel = dir ? `${dir}/package-lock.json` : 'package-lock.json';
-      try {
-        let auditJson;
-        try {
-          auditJson = execFileSync('npm', ['audit', '--json'], {
-            cwd: path.join(c.root, dir), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000,
-          });
-        } catch (err) {
-          // npm audit exits non-zero when vulnerabilities exist; the JSON is
-          // still on stdout.
-          auditJson = err.stdout;
-        }
-        const meta = JSON.parse(auditJson)?.metadata?.vulnerabilities || {};
-        const serious = (meta.high || 0) + (meta.critical || 0);
-        audited++;
-        if (serious > 0) {
-          out.push({
-            id: 'dependency-vulns',
-            severity: 'high',
-            file: rel,
-            detail: `${serious} high/critical known ${serious === 1 ? 'vulnerability' : 'vulnerabilities'} (npm audit).`,
-          });
-        }
-      } catch {
-        unreadable.push(rel);
-      }
     }
     // One lockfile npm could not read is not a clean result for that
     // lockfile. If none of them could be read the check did not run at all;
     // if some could, say which were missed rather than letting the rest
     // stand in for the whole project.
-    if (!audited) {
-      out.length = 0;
+    if (!audit.audited) {
       c.skip('`npm audit` could not run — you are offline, or npm is unavailable');
       return out;
     }
-    if (unreadable.length) {
-      c.notes.push(`Dependency check: \`npm audit\` could not read ${unreadable.join(', ')} (offline, or npm could not resolve them), so ${unreadable.length === 1 ? 'that lockfile was' : 'those lockfiles were'} not checked.`);
+    // One finding per vulnerable package. The old version pushed a single
+    // count per lockfile ("3 high/critical known vulnerabilities"), which
+    // named no package, no advisory and no fixing version — so neither a
+    // person nor an AI reading SHIP-REPORT.md had anything to act on.
+    for (const v of audit.vulns) {
+      // Reported at `info` only when the mapping says this cannot move the
+      // verdict; it still appears in the Dependencies section either way.
+      out.push({ id: 'dependency-vulns', severity: v.severity, file: v.lockfile, vuln: v });
+    }
+    if (audit.unreadable.length) {
+      c.notes.push(`Dependency check: \`npm audit\` could not read ${audit.unreadable.join(', ')} (offline, or npm could not resolve them), so ${audit.unreadable.length === 1 ? 'that lockfile was' : 'those lockfiles were'} not checked.`);
     }
     // A manifest with no lockfile beside it is invisible to npm audit, so a
     // mixed project must not report as fully covered.
     const uncovered = findManifestDirs(c.root, ['package.json'])
-      .filter((d) => !lockDirs.includes(d));
+      .filter((d) => !audit.lockDirs.includes(d));
     if (uncovered.length) {
-      c.notes.push(`Dependency check: audited ${audited} lockfile${audited === 1 ? '' : 's'}, but ${uncovered.map((d) => `${d ? `${d}/` : ''}package.json`).join(', ')} ${uncovered.length === 1 ? 'has' : 'have'} no package-lock.json, so ${uncovered.length === 1 ? 'its' : 'their'} dependencies were not checked. Run \`npm install\` there, then run the gate again.`);
+      c.notes.push(`Dependency check: audited ${audit.audited} lockfile${audit.audited === 1 ? '' : 's'}, but ${uncovered.map((d) => `${d ? `${d}/` : ''}package.json`).join(', ')} ${uncovered.length === 1 ? 'has' : 'have'} no package-lock.json, so ${uncovered.length === 1 ? 'its' : 'their'} dependencies were not checked. Run \`npm install\` there, then run the gate again.`);
     }
+    return out;
+  },
+
+  // The 26th check, and the other half of the staged fix: of the
+  // vulnerabilities above, which ones can actually be fixed right now, and
+  // which of those need a major version bump the user has to decide on.
+  //
+  // It runs `npm audit` even when osv-scanner answered the check above,
+  // because osv reports vulnerabilities and not npm's remediation data —
+  // without this, a user with osv-scanner installed would be the only user
+  // who never gets offered the fix.
+  'dependency-fixes-available': (c) => {
+    const out = [];
+    const audit = dependencyAudit(c);
+    if (!audit.lockDirs.length) return out; // the registry skip explains it
+    // npm could not be read, so whether a fix exists is unknown. Reporting
+    // "no fixes to apply" here would be the false all-clear in miniature:
+    // the check did not run, and must say so.
+    if (!audit.audited) {
+      c.skip('`npm audit` could not run — you are offline, or npm is unavailable — so whether fixes are available is unknown');
+      return out;
+    }
+    const fixable = audit.vulns.filter((v) => v.fixClass !== FIX_NONE);
+    if (!fixable.length) return out;
+    const safe = fixable.filter((v) => v.fixClass === FIX_IN_RANGE);
+    const breaking = fixable.filter((v) => v.fixClass === FIX_BREAKING);
+    // A pin is the user's own doing, so it is reported apart from a breaking
+    // change: same command applies it, different decision behind it.
+    const pinned = fixable.filter((v) => v.fixClass === FIX_PINNED);
+    // One aggregate finding, not one per package. The per-package detail is
+    // already in the check above; repeating it here would say everything
+    // twice in the same report.
+    out.push({
+      id: 'dependency-fix-available',
+      severity: 'info',
+      safeCount: safe.length,
+      breakingCount: breaking.length,
+      breakingPackages: breaking.map((v) => v.package),
+      pinnedCount: pinned.length,
+      pinnedPackages: pinned.map((v) => v.package),
+    });
     return out;
   },
 };
@@ -721,6 +741,25 @@ function runGitleaks(c, out) {
   } finally {
     fs.rmSync(reportPath, { force: true });
   }
+}
+
+// `npm audit` is run once per lockfile per gate run and cached on the
+// context, because two checks read it: the vulnerabilities themselves and
+// which of them can be fixed. Auditing a large tree twice is slow enough to
+// be noticed on the progress lines.
+function dependencyAudit(c) {
+  if (c.auditCache) return c.auditCache;
+  const lockDirs = findManifestDirs(c.root, ['package-lock.json']);
+  const vulns = [];
+  const unreadable = [];
+  let audited = 0;
+  for (const dir of lockDirs) {
+    const res = auditDir(c.root, dir);
+    if (res.ok) { audited++; vulns.push(...res.vulns); }
+    else unreadable.push(res.lockfile);
+  }
+  c.auditCache = { lockDirs, vulns, unreadable, audited };
+  return c.auditCache;
 }
 
 // When osv-scanner is installed it covers every ecosystem (Python, Go, Rust,

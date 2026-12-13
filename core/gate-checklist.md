@@ -15,7 +15,8 @@ This is the full specification of what `shipclear ship` verifies (deterministic 
 | `gitignore-incomplete` | `.gitignore` missing `.env` coverage (or missing entirely) | high |
 | `pii-data-file` | Tracked data files (CSV/TSV/SQL/JSONL) containing real-looking emails or SSNs | high |
 | `test-account` | Hardcoded credential pairs (email + password literals) in source | high |
-| `dependency-vulns` | Known CVEs in dependencies (`npm audit`, high and critical) | high |
+| `dependency-vulns` | Known CVEs in dependencies, one finding per vulnerable package — name, installed version, advisory id and URL, fixing version, and whether a fix can be applied in-range, needs a major version bump, is blocked by a version pin, or does not exist (`npm audit`, every severity) | npm's rating, mapped: critical→critical, high→high, moderate→low, low→info for a production dependency; one step softer for a dev-only one |
+| `dependency-fix-available` | Of those, the ones with a fix not yet applied — split into what `npm audit fix` applies safely and what needs `--force` | info (the vulnerabilities themselves carry the severity) |
 | `credential-in-use-is-public` | The live config (`.env`, compose, k8s, tfvars, Helm values) runs on a value copied from the project's own `.env.example`, a service's documented default, or a leftover placeholder | critical with a production signal, else medium |
 | `public-bucket` | Object storage readable — or **listable** — by anyone (`mc anonymous set download`, `--acl public-read`, wildcard bucket policy, `allUsers`, Azure `container`, Firebase `if true`) | critical when listing or writing is granted, else medium |
 | `proxy-exposes-service` | A public proxy/ingress route forwards wholesale into a backing service (database, queue, object store, admin UI) | critical for databases/queues/admin UIs, high for object storage |

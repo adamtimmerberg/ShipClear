@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { hasRemote, branchNames, hasStash, hasIdentity, run as git } from './git.js';
+import { auditDir, vulnKey, FIX_IN_RANGE, FIX_BREAKING, FIX_PINNED } from './audit.js';
 
 // Single source for the block both `setup` and the auto-fix append. Ignores
 // SHIP-REPORT.md too: a committed report is a map of exactly where the
@@ -156,5 +158,101 @@ export function resetHistory(root, findings) {
   for (const f of targets) f.resolved = true;
   return {
     done: `Reset git history to remove the leaked secret from old commits — your files are untouched, only the old commits are gone.${guardNote}${identityNote} You still need to rotate the key.`,
+  };
+}
+
+/**
+ * The staged dependency fix: `npm audit fix`, and on request `--force`.
+ *
+ * Deliberately NOT part of applyFixes. Every fix in there only ever *adds*
+ * protection — a .gitignore line, an .env.example — so it cannot break a
+ * working app, which is why it is safe to run unprompted on every `ship`.
+ * This one rewrites package-lock.json and node_modules — and with --force,
+ * package.json too, which is a file the user commits. The failure mode of
+ * getting that wrong is ugly and quiet: the app worked when the user last
+ * tested it, ShipClear changed its dependencies, and they deployed.
+ *
+ * So it is opt-in, it is staged, and `--force` is never reached without the
+ * user saying so. Plain `npm audit fix` stays within the ranges the project
+ * already declares and cannot change an API; `--force` accepts major version
+ * bumps and can.
+ *
+ * What was actually fixed is established by re-auditing, not by reading
+ * npm's exit code — `npm audit fix` exits non-zero when it could not fix
+ * everything, having often fixed some of it, so the exit code answers a
+ * different question than the one the user asked.
+ *
+ * Returns { applied, introduced, remaining, failed } — all plain strings
+ * ready to print, plus the keys of the vulnerabilities that are gone so the
+ * caller can mark their findings resolved.
+ */
+export function fixDependencies(root, lockDirs, { force = false, timeout = 300000 } = {}) {
+  const applied = [];
+  const fixedKeys = [];
+  const introduced = [];
+  const failed = [];
+
+  for (const dir of lockDirs) {
+    const before = auditDir(root, dir);
+    if (!before.ok) {
+      failed.push(`${before.lockfile}: could not read \`npm audit\` before fixing (${before.error}), so nothing was changed here.`);
+      continue;
+    }
+    const args = force ? ['audit', 'fix', '--force'] : ['audit', 'fix'];
+    try {
+      execFileSync('npm', args, {
+        cwd: path.join(root, dir), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout,
+        maxBuffer: 32 * 1024 * 1024,
+      });
+    } catch (err) {
+      // Non-zero here means "could not fix everything", not "did nothing".
+      // The re-audit below is what decides; a hard failure shows up there as
+      // nothing having changed.
+      if (err.code === 'ENOENT') {
+        failed.push(`${before.lockfile}: npm is not available on this machine, so nothing was changed.`);
+        continue;
+      }
+    }
+    const after = auditDir(root, dir);
+    if (!after.ok) {
+      failed.push(`${before.lockfile}: \`npm audit fix\` ran, but the re-check afterwards could not run (${after.error}) — so ShipClear cannot say what changed. Run \`npm audit\` yourself to see where you stand.`);
+      continue;
+    }
+    const remainingKeys = new Set(after.vulns.map(vulnKey));
+    const beforeKeys = new Set(before.vulns.map(vulnKey));
+    for (const v of before.vulns) {
+      if (remainingKeys.has(vulnKey(v))) continue;
+      fixedKeys.push(vulnKey(v));
+      const from = v.installed ? ` ${v.installed}` : '';
+      const to = v.fixVersion ? ` → ${v.fixVersion}` : '';
+      applied.push(`${v.package}${from}${to}${v.npmSeverity ? ` (${v.npmSeverity})` : ''}`);
+    }
+    // An upgrade can pull in a package with a vulnerability of its own. Rare,
+    // but silently trading one hole for another under a line that says
+    // "fixed" is exactly the kind of false all-clear this tool exists to
+    // prevent — so it gets said out loud.
+    for (const v of after.vulns) {
+      if (!beforeKeys.has(vulnKey(v))) {
+        introduced.push(`${v.package}${v.installed ? ` ${v.installed}` : ''} (${v.npmSeverity}) — new, pulled in by this upgrade`);
+      }
+    }
+  }
+  return { applied, fixedKeys, introduced, failed };
+}
+
+/**
+ * The two stages, as the sets the user is choosing between.
+ *
+ * `forced` is everything plain `npm audit fix` refuses — major version bumps
+ * and fixes a version pin excludes. They need the same flag, so they are one
+ * stage, but they are listed apart in the offer: a major bump may need code
+ * changes, while a pin is a choice the user already made and can unmake.
+ */
+export function fixStages(vulns) {
+  return {
+    safe: vulns.filter((v) => v.fixClass === FIX_IN_RANGE),
+    breaking: vulns.filter((v) => v.fixClass === FIX_BREAKING),
+    pinned: vulns.filter((v) => v.fixClass === FIX_PINNED),
+    forced: vulns.filter((v) => v.fixClass === FIX_BREAKING || v.fixClass === FIX_PINNED),
   };
 }

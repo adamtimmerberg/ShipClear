@@ -16,6 +16,7 @@ import { githubSlug, badgeMarkdown, withBadge, workflowYaml, installBadge, WORKF
 import { runProbe, normalizeBase } from '../cli/lib/probe.js';
 import { runInfraChecks } from '../cli/lib/infra.js';
 import { isSkippedPath } from '../cli/lib/scan.js';
+import { parseAudit } from '../cli/lib/audit.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let passed = 0;
@@ -1290,6 +1291,18 @@ console.log('\nadapters');
     /Never run `shipclear ship --fix-history` on the user's behalf/.test(cmd));
   check('generic instructions carry the same rule',
     /Never run `shipclear ship --fix-history` on the user's behalf/.test(generic));
+  // The dependency fix is the one place an adapter is *allowed* to change the
+  // project, and only the half that cannot break it. --force accepts major
+  // bumps, overrides pins the user chose, and rewrites package.json — same
+  // class of decision as rewriting history, so it stays human.
+  for (const [rel, text] of [['safe-to-ship', cmd], ['generic instructions', generic]]) {
+    check(`${rel} forbids the forced dependency upgrade`,
+      /Never run `shipclear ship --fix-deps=force`/.test(text), text.slice(0, 200));
+    check(`${rel} permits the safe dependency upgrade, so the easy fix still happens`,
+      /--fix-deps\` applies upgrades within the version ranges/.test(text));
+    check(`${rel} says --force rewrites package.json, not just the lockfile`,
+      /rewrites `package\.json` as well as the lockfile/.test(text));
+  }
 }
 
 // --- help must document every command and flag the CLI actually accepts ---
@@ -2157,8 +2170,38 @@ console.log('\nship report output');
   }
 
   // Next steps, and the guardrail that has to survive a copy-paste.
-  const bad = render('DO_NOT_SHIP');
+  // Rendered with a credential finding, because the rotation step is
+  // conditional on one being present — see the dependency-only case below.
+  const bad = render('DO_NOT_SHIP', {
+    findings: [{ id: 'secret-in-code', severity: 'critical', file: 'server.js', line: 7 }],
+  });
   check('a blocking verdict puts key rotation first', /1\. Rotate the keys/.test(bad));
+  // A critical dependency vulnerability blocks the verdict with no key
+  // anywhere in the report. "Rotate the keys listed above" then points at a
+  // list that does not exist — the same defect 1.6.1 shipped to fix in the
+  // cleared verdict, in the other branch.
+  {
+    const depOnly = render('DO_NOT_SHIP', {
+      findings: [{
+        id: 'dependency-vulns',
+        severity: 'critical',
+        file: 'package-lock.json',
+        vuln: {
+          package: 'minimist', installed: '0.0.8', npmSeverity: 'critical', dev: false,
+          advisories: [{ id: 'GHSA-xvch-5gv4-984h', url: 'https://github.com/advisories/GHSA-xvch-5gv4-984h', severity: 'critical' }],
+          through: [], fixClass: 'breaking', fixVersion: '1.2.8', fixPackage: 'minimist',
+          lockfile: 'package-lock.json',
+        },
+      }],
+    });
+    check('a dependency-only block never tells you to rotate keys that are not there',
+      !/Rotate the keys/.test(depOnly), depOnly);
+    check('...and still opens with something to do', /1\. Fix the findings/.test(depOnly), depOnly);
+    // The staged fix is the actionable part of a dependency block, so the
+    // breaking upgrade has to reach the next steps with its real versions.
+    check('...and hands over a paste-ready prompt naming the package and versions',
+      /Upgrade minimist from 0\.0\.8 to 1\.2\.8/.test(depOnly), depOnly);
+  }
   // A reader who has installed nothing can only run it through npx, so every
   // instruction to re-run has to say so.
   check('every instruction to re-run the gate uses npx', (() => {
@@ -2186,7 +2229,11 @@ console.log('\nship report output');
   })());
   check('...with the guardrail inside the quoted prompt, where a copy will take it', (() => {
     const quoted = bad.slice(bad.indexOf('"Read SHIP-REPORT.md'), bad.indexOf('run it myself."'));
-    return /Don't rewrite git history/.test(quoted) && /--fix-history or --probe/.test(quoted);
+    // Each flag asserted on its own, not as one joined string: the list has
+    // grown once already (--fix-deps=force), and pinning the punctuation
+    // between them makes every future addition look like a regression.
+    return /Don't rewrite git history/.test(quoted)
+      && /--fix-history/.test(quoted) && /--probe/.test(quoted) && /--fix-deps=force/.test(quoted);
   })());
   // `cat` is not a command in cmd.exe; PowerShell aliases both, so `type` is
   // the one that works in either Windows shell.
@@ -2298,6 +2345,307 @@ console.log('\ndocumented counts');
   check(`the README's semantic count matches the checklist (${SEMANTIC_CHECKS.length})`,
     readme.includes(`${SEMANTIC_CHECKS.length}-point semantic checklist`),
     (readme.match(/[\w-]+-point semantic checklist/) || ['not found'])[0]);
+}
+
+
+// The dependency story: npm audit read into named packages with a named
+// remedy, and the staged fix built on that classification.
+//
+// The parser is tested against captured `npm audit --json` payloads rather
+// than live output. A test that needs the network and a current advisory
+// database tells you nothing on the day either one moves, and this project
+// has already shipped a scanner whose runner no CI job ever executed
+// (wiki/gotchas/optional-tools-are-untested-paths.md).
+console.log('\ndependency audit parsing');
+{
+  // Shape taken verbatim from `npm audit --json` on npm 10, trimmed to the
+  // fields the parser reads.
+  const payload = {
+    auditReportVersion: 2,
+    vulnerabilities: {
+      minimist: {
+        name: 'minimist', severity: 'critical', isDirect: true,
+        via: [
+          { source: 1096466, name: 'minimist', title: 'Prototype Pollution in minimist', url: 'https://github.com/advisories/GHSA-vh95-rmgr-6w4m', severity: 'moderate', range: '<0.2.1' },
+          { source: 1097677, name: 'minimist', title: 'Prototype Pollution in minimist', url: 'https://github.com/advisories/GHSA-xvch-5gv4-984h', severity: 'critical', range: '<0.2.4' },
+        ],
+        effects: [], range: '<=0.2.3', nodes: ['node_modules/minimist'],
+        fixAvailable: { name: 'minimist', version: '1.2.8', isSemVerMajor: true },
+      },
+      'tar-fs': {
+        name: 'tar-fs', severity: 'high', isDirect: true,
+        via: [{ source: 1105196, name: 'tar-fs', title: 'tar-fs path traversal', url: 'https://github.com/advisories/GHSA-pq67-2wwv-3xjx', severity: 'high', range: '<2.1.3' }],
+        effects: [], range: '2.0.0 - 2.1.3', nodes: ['node_modules/tar-fs'],
+        fixAvailable: { name: 'tar-fs', version: '2.1.6', isSemVerMajor: false },
+      },
+      esbuild: {
+        name: 'esbuild', severity: 'moderate', isDirect: false,
+        via: [{ source: 1102341, name: 'esbuild', title: 'esbuild dev server request', url: 'https://github.com/advisories/GHSA-67mh-4wv8-2f99', severity: 'moderate', range: '<=0.24.2' }],
+        effects: ['vite'], range: '<=0.24.2', nodes: ['node_modules/esbuild'],
+        fixAvailable: { name: 'esbuild', version: '0.25.0', isSemVerMajor: false },
+      },
+      cookie: {
+        name: 'cookie', severity: 'low', isDirect: true,
+        via: [{ source: 1103907, name: 'cookie', title: 'cookie accepts out-of-bounds characters', url: 'https://github.com/advisories/GHSA-pxg6-pf52-xh8x', severity: 'low', range: '<0.7.0' }],
+        effects: [], range: '<0.7.0', nodes: ['node_modules/cookie'],
+        fixAvailable: { name: 'cookie', version: '2.0.2', isSemVerMajor: true },
+      },
+      vite: {
+        name: 'vite', severity: 'moderate', isDirect: true,
+        via: ['esbuild'],
+        effects: [], range: '0.11.0 - 6.1.6', nodes: ['node_modules/vite'],
+        fixAvailable: false,
+      },
+    },
+  };
+  // What package-lock.json says is installed at each of those node paths.
+  const index = new Map([
+    ['node_modules/minimist', { version: '0.0.8', dev: false }],
+    ['node_modules/tar-fs', { version: '2.1.1', dev: false }],
+    ['node_modules/esbuild', { version: '0.21.5', dev: true }],
+    ['node_modules/vite', { version: '5.4.0', dev: false }],
+    ['node_modules/cookie', { version: '0.5.0', dev: false }],
+  ]);
+
+  const byName = (vs) => Object.fromEntries(vs.map((v) => [v.package, v]));
+
+  // No dry-run data: the classifier falls back to npm's isSemVerMajor.
+  const plain = byName(parseAudit(payload, { index }));
+
+  check('every vulnerable package becomes its own finding, not a count',
+    Object.keys(plain).length === 5, Object.keys(plain).join(', '));
+  // The old check dropped moderate and low on the floor and reported a count
+  // of high/critical. All four of npm's real severities must survive into a
+  // named finding with a named remedy — reporting only the loud ones is how a
+  // project ships believing its dependencies were looked at.
+  for (const [pkgName, npmSev] of [['minimist', 'critical'], ['tar-fs', 'high'], ['vite', 'moderate'], ['cookie', 'low']]) {
+    check(`an npm ${npmSev} is reported, named, with its advisory`,
+      plain[pkgName] && plain[pkgName].npmSeverity === npmSev
+      && plain[pkgName].installed
+      && (plain[pkgName].advisories.length > 0 || plain[pkgName].through.length > 0),
+      JSON.stringify(plain[pkgName] && { s: plain[pkgName].npmSeverity, i: plain[pkgName].installed }));
+  }
+  // And the fix classification is severity-blind: `npm audit fix` upgrades
+  // whatever it can, so a low with a published fix is as fixable as a
+  // critical, and must be offered rather than quietly left behind.
+  check('fix availability is independent of severity',
+    plain.cookie.fixClass === 'breaking' && plain.cookie.fixVersion === '2.0.2',
+    `${plain.cookie.fixClass} ${plain.cookie.fixVersion}`);
+  check('the installed version comes from the lockfile, not the vulnerable range',
+    plain.minimist.installed === '0.0.8', plain.minimist.installed);
+  check('the advisory kept is the worst one, matching the package severity',
+    plain.minimist.advisories.some((a) => a.id === 'GHSA-xvch-5gv4-984h'),
+    plain.minimist.advisories.map((a) => a.id).join(', '));
+  check('the advisory carries a URL a reader can open',
+    /^https:\/\/github\.com\/advisories\/GHSA-/.test(plain['tar-fs'].advisories[0].url),
+    plain['tar-fs'].advisories[0].url);
+  // A transitive vulnerability has no advisory of its own. Naming the package
+  // it arrives through is the difference between a line you can act on and a
+  // dead end.
+  check('a package vulnerable only through a dependency names that dependency',
+    plain.vite.advisories.length === 0 && plain.vite.through.includes('esbuild'),
+    JSON.stringify(plain.vite.through));
+  check('a dev-only dependency is marked as one', plain.esbuild.dev === true);
+  check('...and a production dependency is not', plain.minimist.dev === false);
+
+  // The severity mapping, which decides the verdict. npm's words are not
+  // ShipClear's: see the table in cli/lib/audit.js.
+  check('a critical in a production dependency is critical, so the verdict blocks',
+    plain.minimist.severity === 'critical', plain.minimist.severity);
+  check('a high in a production dependency is high', plain['tar-fs'].severity === 'high');
+  // Nearly every real tree has a moderate. Mapping them to medium would make
+  // SHIP WITH FIXES the resting state of every project, and a verdict that is
+  // always yellow carries no information.
+  check('a moderate is reported but does not move the verdict',
+    plain.vite.severity === 'low' && verdictOf([{ id: 'dependency-vulns', severity: plain.vite.severity }]) === 'CLEARED',
+    plain.vite.severity);
+  check('a moderate in a dev-only dependency is softer still',
+    plain.esbuild.severity === 'info', plain.esbuild.severity);
+
+  check('a package with no published fix is classed as such',
+    plain.vite.fixClass === 'none', plain.vite.fixClass);
+  check('a major version bump is classed as breaking',
+    plain.minimist.fixClass === 'breaking', plain.minimist.fixClass);
+
+  // The bug this classification exists to prevent. npm reports
+  // isSemVerMajor:false for the tar-fs fix, so trusting that flag reported it
+  // as "fixable now, safely" — and then `npm audit fix` refused it, because
+  // the project pins "2.1.1" and 2.1.6 is outside the stated range. The gate
+  // claimed to have handled something it had not.
+  {
+    // What `npm audit fix --dry-run` says it would install: tar-fs is absent,
+    // because the pin excludes it.
+    const dryRun = new Map([['esbuild', new Set(['0.25.0'])]]);
+    const withDryRun = byName(parseAudit(payload, { index, fixable: dryRun }));
+    check('a fix npm will actually apply is classed in-range',
+      withDryRun.esbuild.fixClass === 'in-range', withDryRun.esbuild.fixClass);
+    check('a non-major fix npm refuses is classed pinned, never "safe"',
+      withDryRun['tar-fs'].fixClass === 'pinned', withDryRun['tar-fs'].fixClass);
+    check('...and is never reported as applied by the safe stage',
+      withDryRun['tar-fs'].fixClass !== 'in-range');
+    check('a major bump stays breaking even when the dry-run skips it',
+      withDryRun.minimist.fixClass === 'breaking', withDryRun.minimist.fixClass);
+  }
+
+  // npm 6 produced a different shape entirely. Returning "no vulnerabilities"
+  // for a payload we cannot read would be a false all-clear, so it throws and
+  // the caller reports the check as skipped.
+  let threw = false;
+  try { parseAudit({ advisories: {} }); } catch { threw = true; }
+  check('an unreadable audit payload throws rather than reporting clean', threw);
+}
+
+console.log('\ndependency report section');
+{
+  const vuln = (over = {}) => ({
+    package: 'pkg', installed: '1.0.0', range: '<1.0.1', npmSeverity: 'high',
+    severity: 'high', dev: false, direct: true, through: [],
+    advisories: [{ id: 'GHSA-aaaa-bbbb-cccc', url: 'https://github.com/advisories/GHSA-aaaa-bbbb-cccc', severity: 'high' }],
+    lockfile: 'package-lock.json', fixClass: 'in-range', fixVersion: '1.0.1', fixPackage: 'pkg',
+    ...over,
+  });
+  const finding = (v) => ({ id: 'dependency-vulns', severity: v.severity, file: v.lockfile, vuln: v });
+
+  const all = [
+    finding(vuln({ package: 'safe-one', fixClass: 'in-range', fixVersion: '1.0.1' })),
+    finding(vuln({ package: 'major-one', fixClass: 'breaking', fixVersion: '3.0.0' })),
+    finding(vuln({ package: 'pinned-one', fixClass: 'pinned', fixVersion: '1.0.9' })),
+    finding(vuln({ package: 'stuck-one', fixClass: 'none', fixVersion: null })),
+  ];
+  const md = renderMarkdown({ findings: all, notes: [], verdict: 'SHIP_WITH_FIXES', version: '9.9.9', checks: [] });
+
+  check('the report gives dependencies their own section', md.includes('## Dependencies'), md.slice(0, 200));
+  // Grouped by what can be done, because that is the only grouping a reader
+  // can act on.
+  check('...grouped by fix path', md.includes('### Fixable right now, safely (1)')
+    && md.includes('### Needing a major version bump (1)')
+    && md.includes('### Blocked by a version pin in your package.json (1)')
+    && md.includes('### No fix published yet (1)'));
+  check('...naming every package, its version and its advisory link',
+    ['safe-one', 'major-one', 'pinned-one', 'stuck-one'].every((p) => md.includes(`\`${p}\``))
+    && md.includes('https://github.com/advisories/GHSA-aaaa-bbbb-cccc'));
+  check('...with the command for each stage', md.includes('npx shipclear ship --fix-deps\n')
+    && md.includes('npx shipclear ship --fix-deps=force'));
+  // The whole reason there is no acceptance file: nothing may make a finding
+  // disappear in a tool whose worst failure is a false all-clear.
+  check('...and says plainly that an unfixable one will keep reappearing',
+    /reappear on every run/.test(md), md.slice(md.indexOf('### No fix published')));
+
+  // A dozen vulnerable packages as a dozen What/Why/Fix entries bury the one
+  // hardcoded secret that actually needs a person.
+  check('dependency findings stay out of the main findings list',
+    !md.includes('## Findings ('), md.slice(0, 400));
+  check('...and the report says where they went instead, by heading name',
+    md.includes('"Dependencies" section'), md);
+
+  const term = renderTerminal({ findings: all, notes: [], verdict: 'SHIP_WITH_FIXES', version: '9.9.9', checks: [] });
+  check('the terminal gets a tally and the commands, not every package',
+    term.includes('Dependencies — 4 vulnerable packages')
+    && term.includes('1 fixable now, safely')
+    && !term.includes('why it matters'), term);
+  check('...and points at the report section by its heading',
+    term.includes('"Dependencies" section of SHIP-REPORT.md'), term);
+  // 1.6.1 shipped because a pointer named a position the content was not at.
+  check('...and that heading actually exists in the report', md.includes('## Dependencies'));
+
+  // The paste-ready prompt carries only the upgrades that need code changes.
+  // The safe ones ShipClear applies itself a keystroke later, and two agents
+  // editing one lockfile is a conflict rather than a fix.
+  check('the AI prompt carries the breaking upgrade',
+    /Upgrade major-one from 1\.0\.0 to 3\.0\.0/.test(md), md.slice(md.indexOf('What to do next')));
+  check('...and not the safe one, which ShipClear applies itself',
+    !/Upgrade safe-one/.test(md));
+  check('...and tells the AI to update the call sites', /update every call site/.test(md));
+  // An agent let loose on --fix-deps=force rewrites the lockfile and can
+  // break the app, so the guardrail travels inside the quoted prompt.
+  check('the copy-paste guardrail names the forced fix',
+    md.includes('--fix-deps=force — tell me if a finding'), md);
+}
+
+
+// The staged fix, end to end. These need npm and the network: a lockfile has
+// to be resolved and `npm audit` has to reach the advisory database. When
+// that is unavailable the fixture cannot be built, and the block reports that
+// rather than passing vacuously — the same shape as the gitleaks-gated tests
+// above, where the count difference between CI jobs is what proves they ran.
+console.log('\nstaged dependency fix (needs npm + network)');
+{
+  const bin = path.join(here, '../cli/bin/shipclear.js');
+  // tar-fs 2.1.1 with a caret range: the fix (2.1.6) is in-range, so plain
+  // `npm audit fix` will apply it. Pinning it instead is the other case,
+  // covered by the parser tests, which need no network.
+  const dir = emptyRepo('dep-staged');
+  let built = false;
+  try {
+    execFileSync('npm', ['install', 'tar-fs@2.1.1', '--package-lock-only', '--no-audit', '--no-fund'],
+      { cwd: dir, stdio: 'ignore', timeout: 120000 });
+    const pkg = path.join(dir, 'package.json');
+    fs.writeFileSync(pkg, fs.readFileSync(pkg, 'utf8').replace('"tar-fs": "2.1.1"', '"tar-fs": "^2.1.1"'));
+    built = fs.existsSync(path.join(dir, 'package-lock.json'));
+  } catch { built = false; }
+
+  const vulnsOf = (d) => runGate(d).findings.filter((f) => f.id === 'dependency-vulns' && f.vuln).map((f) => f.vuln);
+
+  if (!built || vulnsOf(dir).length === 0) {
+    // A silent skip in CI is how this project shipped a scanner runner that
+    // had never executed — twice. On a developer machine with no network
+    // this block genuinely cannot run; in CI, where the network is expected,
+    // not running is itself the failure.
+    if (process.env.CI) {
+      check('the staged-fix fixture builds in CI, so this path is not shipping unrun', false,
+        `npm could not build a vulnerable fixture (built=${built})`);
+    } else {
+      console.log('  – skipped: npm could not build a vulnerable fixture here (offline?)');
+    }
+  } else {
+    check('the gate finds the vulnerable package and says a safe fix exists',
+      vulnsOf(dir).some((v) => v.package === 'tar-fs' && v.fixClass === 'in-range'),
+      JSON.stringify(vulnsOf(dir).map((v) => [v.package, v.fixClass])));
+    // The version the user is moved TO is the most useful number in the row,
+    // and npm omits it in exactly this case (`fixAvailable: true`), so it has
+    // to come from the dry-run plan.
+    check('...naming the version it would move to',
+      vulnsOf(dir).some((v) => v.package === 'tar-fs' && /^2\.1\.[2-9]/.test(v.fixVersion || '')),
+      JSON.stringify(vulnsOf(dir).map((v) => [v.package, v.fixVersion])));
+
+    const lockPath = path.join(dir, 'package-lock.json');
+    const pkgPath = path.join(dir, 'package.json');
+    const lockBefore = fs.readFileSync(lockPath, 'utf8');
+    const pkgBefore = fs.readFileSync(pkgPath, 'utf8');
+
+    // THE safety property, and the one that makes the same command correct
+    // for a person and for an AI assistant invoking the gate as a tool.
+    // spawnSync gives the child no TTY, which is exactly how an agent or a CI
+    // job runs it: there is nobody to ask, so nothing may be changed.
+    const quiet = spawnSync('node', [bin, 'ship'], { cwd: dir, encoding: 'utf8', timeout: 300000 });
+    check('with no terminal, a plain ship changes no lockfile',
+      fs.readFileSync(lockPath, 'utf8') === lockBefore);
+    check('...and no package.json', fs.readFileSync(pkgPath, 'utf8') === pkgBefore);
+    check('...and says so, with the flag that would do it',
+      /no terminal here to ask in/.test(quiet.stdout) && /--fix-deps/.test(quiet.stdout),
+      quiet.stdout.slice(-600));
+
+    // --no-fix means "do not touch my project", and a lockfile rewrite is the
+    // largest touch ShipClear has.
+    const noFix = spawnSync('node', [bin, 'ship', '--no-fix', '--fix-deps'], { cwd: dir, encoding: 'utf8', timeout: 300000 });
+    check('--no-fix suppresses the dependency upgrade even when --fix-deps is passed',
+      fs.readFileSync(lockPath, 'utf8') === lockBefore, noFix.stdout.slice(-400));
+
+    // And the flag does apply it, which is the other half of the contract.
+    const applied = spawnSync('node', [bin, 'ship', '--fix-deps'], { cwd: dir, encoding: 'utf8', timeout: 300000 });
+    check('--fix-deps applies the safe upgrade',
+      fs.readFileSync(lockPath, 'utf8') !== lockBefore, applied.stdout.slice(-600));
+    check('...and reports which package moved, and to where',
+      /Upgraded 1 vulnerable package: tar-fs 2\.1\.1 → 2\.1\.\d/.test(applied.stdout),
+      applied.stdout.slice(-800));
+    check('...and the vulnerability is actually gone afterwards',
+      vulnsOf(dir).every((v) => v.package !== 'tar-fs'),
+      JSON.stringify(vulnsOf(dir).map((v) => v.package)));
+    // A fix that cannot break the app still must not claim more than it did.
+    check('...without claiming a major version bump it did not make',
+      !/major version bump can change/.test(applied.stdout));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 console.log(`\n${passed} passed, ${failures.length} failed\n`);
