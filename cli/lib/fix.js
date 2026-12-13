@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+
+// See cli/lib/audit.js: `npm` is `npm.cmd` on Windows, which Node will not
+// spawn without a shell since 20.12.
+const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 import { hasRemote, branchNames, hasStash, hasIdentity, run as git } from './git.js';
 import { auditDir, vulnKey, FIX_IN_RANGE, FIX_BREAKING, FIX_PINNED } from './audit.js';
 
@@ -200,7 +204,7 @@ export function fixDependencies(root, lockDirs, { force = false, timeout = 30000
     }
     const args = force ? ['audit', 'fix', '--force'] : ['audit', 'fix'];
     try {
-      execFileSync('npm', args, {
+      execFileSync(NPM, args, {
         cwd: path.join(root, dir), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout,
         maxBuffer: 32 * 1024 * 1024,
       });
@@ -208,8 +212,12 @@ export function fixDependencies(root, lockDirs, { force = false, timeout = 30000
       // Non-zero here means "could not fix everything", not "did nothing".
       // The re-audit below is what decides; a hard failure shows up there as
       // nothing having changed.
-      if (err.code === 'ENOENT') {
-        failed.push(`${before.lockfile}: npm is not available on this machine, so nothing was changed.`);
+      // ENOENT: no npm on PATH. EINVAL: Windows refusing a .cmd spawn, which
+      // the NPM constant above is meant to prevent — if it still happens, it
+      // is not "npm could not fix everything", so do not re-audit and report
+      // a result as though the fix had run.
+      if (err.code === 'ENOENT' || err.code === 'EINVAL') {
+        failed.push(`${before.lockfile}: npm could not be run on this machine (${err.code}), so nothing was changed.`);
         continue;
       }
     }

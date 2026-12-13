@@ -16,7 +16,7 @@ import { githubSlug, badgeMarkdown, withBadge, workflowYaml, installBadge, WORKF
 import { runProbe, normalizeBase } from '../cli/lib/probe.js';
 import { runInfraChecks } from '../cli/lib/infra.js';
 import { isSkippedPath } from '../cli/lib/scan.js';
-import { parseAudit } from '../cli/lib/audit.js';
+import { parseAudit, parsePlanLines } from '../cli/lib/audit.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let passed = 0;
@@ -2487,6 +2487,46 @@ console.log('\ndependency audit parsing');
       withDryRun.minimist.fixClass === 'breaking', withDryRun.minimist.fixClass);
   }
 
+  // npm 10 ignores `--json` for `audit fix` and prints its plan as plain
+  // lines. Node 20 ships npm 10, so this was the majority of supported
+  // installs — and reading only the JSON shape meant every one of those users
+  // fell back to the isSemVerMajor guess, which is the false "fixable now,
+  // safely" promise this classification exists to prevent. CI caught it only
+  // because the runner is older than the development machine.
+  {
+    const npm10 = parsePlanLines([
+      'add tar-fs 2.1.6',
+      'add wrappy 1.0.2',
+      'change lodash 4.17.11 4.17.21',
+      'remove leftpad 1.0.0',
+    ].join('\n'));
+    check("npm 10's line-format plan is read as well as npm 11+'s JSON",
+      npm10 && npm10.get('tar-fs')?.has('2.1.6'), JSON.stringify([...(npm10 || new Map())]));
+    // `change` names the old version first and the new one second; the fix is
+    // the one being moved to.
+    check('...taking the new version from a change line, not the old one',
+      npm10.get('lodash')?.has('4.17.21') && !npm10.get('lodash')?.has('4.17.11'),
+      JSON.stringify([...npm10.get('lodash') || []]));
+    check('...and output with no plan in it is unknown, not an empty plan',
+      parsePlanLines('up to date, audited 20 packages') === null);
+  }
+
+  // Not executable on Linux, so asserted at the source level — the same way
+  // the adapter rules are. On Windows `npm` is `npm.cmd`, which Node has
+  // refused to spawn without a shell since 20.12, so `execFileSync('npm', …)`
+  // throws EINVAL and every Windows user would be told their dependencies
+  // could not be checked on a machine where npm works fine.
+  for (const rel of ['cli/lib/audit.js', 'cli/lib/fix.js']) {
+    const src = fs.readFileSync(path.join(here, '..', rel), 'utf8');
+    check(`${rel} spawns npm by a name Windows can actually run`,
+      /process\.platform === 'win32' \? 'npm\.cmd' : 'npm'/.test(src), rel);
+    // Comments stripped first: these files explain the trap by quoting the
+    // broken call, and matching the explanation would be a false positive.
+    const code = src.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    check(`${rel} never spawns the bare string 'npm'`,
+      !/execFileSync\(\s*'npm'/.test(code), rel);
+  }
+
   // npm 6 produced a different shape entirely. Returning "no vulnerabilities"
   // for a payload we cannot read would be a false all-clear, so it throws and
   // the caller reports the check as skipped.
@@ -2577,7 +2617,10 @@ console.log('\nstaged dependency fix (needs npm + network)');
   const dir = emptyRepo('dep-staged');
   let built = false;
   try {
-    execFileSync('npm', ['install', 'tar-fs@2.1.1', '--package-lock-only', '--no-audit', '--no-fund'],
+    // `npm` is `npm.cmd` on Windows and Node will not spawn a .cmd without a
+    // shell since 20.12 — the same trap cli/lib/audit.js names.
+    execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      ['install', 'tar-fs@2.1.1', '--package-lock-only', '--no-audit', '--no-fund'],
       { cwd: dir, stdio: 'ignore', timeout: 120000 });
     const pkg = path.join(dir, 'package.json');
     fs.writeFileSync(pkg, fs.readFileSync(pkg, 'utf8').replace('"tar-fs": "2.1.1"', '"tar-fs": "^2.1.1"'));

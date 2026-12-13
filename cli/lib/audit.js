@@ -14,6 +14,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
+// On Windows `npm` is `npm.cmd`, and Node 20.12 / 18.20 onward refuse to spawn
+// a .cmd through child_process without a shell (the fix for CVE-2024-27980).
+// `execFileSync('npm', …)` therefore throws EINVAL there, which this module
+// would read as "npm is unavailable" and report as a skipped check — so a
+// Windows user would be told their dependencies could not be checked, on a
+// machine where npm works perfectly.
+//
+// Naming the real file is the fix. Using `shell: true` instead would work but
+// puts every argument through a command line, and this project has already
+// been bitten once by Windows shell differences
+// (gotchas/windows-guard-rewrite.md).
+const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+
 // npm's severity words are not ShipClear's, and mapping them one-to-one
 // would wreck the verdict's meaning in both directions.
 //
@@ -178,17 +191,43 @@ function classifyFix(name, fixAvailable, fixable, installed) {
   return { fixClass: isMajor ? FIX_BREAKING : FIX_PINNED, fixVersion, fixPackage };
 }
 
+// npm 10 ignores `--json` for `audit fix` and prints its plan as plain lines
+// on stdout instead — `add tar-fs 2.1.6`, `change bar 1.0.0 2.0.0`. npm 11 and
+// 12 honour the flag. Both shapes have to be read, because the alternative is
+// that every user on npm 10 silently falls back to the `isSemVerMajor` guess
+// this whole function exists to replace — which is how a pin-blocked fix gets
+// reported as "fixable now, safely" and then does nothing.
+//
+// Node 20 ships npm 10, so this is not a long tail: it was the majority of
+// supported installs when this was written, and CI caught it only because the
+// runner is older than the development machine.
+export function parsePlanLines(text) {
+  const map = new Map();
+  for (const line of text.split('\n')) {
+    const m = line.match(/^\s*(?:add|change|update)\s+(\S+)\s+(.*)$/);
+    if (!m) continue;
+    // `change` carries both the old and the new version; the fix is the last
+    // one named on the line.
+    const versions = m[2].trim().split(/\s+/).filter((v) => /^\d+\.\d+\.\d+/.test(v));
+    if (!versions.length) continue;
+    if (!map.has(m[1])) map.set(m[1], new Set());
+    map.get(m[1]).add(versions[versions.length - 1]);
+  }
+  return map.size ? map : null;
+}
+
 /**
  * What plain `npm audit fix` would actually install here, as name → versions.
  *
- * Read-only: `--dry-run` resolves the tree and reports, changing nothing.
+ * Read-only: `--dry-run` resolves the tree and reports, changing nothing
+ * (verified: lockfile byte-identical, no node_modules created).
  * Run only when something has a fix to apply, so a clean project pays
  * nothing for it.
  */
 function dryRunFixable(dirAbs, timeout) {
   let json;
   try {
-    json = execFileSync('npm', ['audit', 'fix', '--dry-run', '--json'], {
+    json = execFileSync(NPM, ['audit', 'fix', '--dry-run', '--json'], {
       cwd: dirAbs, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout,
       maxBuffer: 32 * 1024 * 1024,
     });
@@ -207,9 +246,16 @@ function dryRunFixable(dirAbs, timeout) {
       if (!map.has(entry.name)) map.set(entry.name, new Set());
       map.get(entry.name).add(entry.version);
     }
+    // Returned even when empty. An empty plan from a dry-run that DID run is
+    // the authoritative answer "npm will fix nothing here" — which is exactly
+    // how a pin-blocked fix is detected. Treating it as missing data would
+    // fall back to the isSemVerMajor guess and re-create the false promise.
     return map;
   } catch {
-    return null;
+    // Not JSON: npm 10's line format, which carries the same information.
+    // Unparseable output is genuinely unknown, so an empty result there stays
+    // null and the caller falls back rather than asserting.
+    return parsePlanLines(json);
   }
 }
 
@@ -230,7 +276,13 @@ export function parseAudit(json, { index = null, lockfile = 'package-lock.json',
   // unparseable payload as "the check could not run" rather than as clean.
   const vulnerabilities = report?.vulnerabilities;
   if (!vulnerabilities || typeof vulnerabilities !== 'object') {
-    throw new Error('npm audit returned no vulnerabilities map (npm 6 or older?)');
+    // npm reports its own failures as `{ error: { summary, detail } }`. Saying
+    // what npm said beats guessing "you are offline" at a user whose real
+    // problem is a lockfile npm would not read.
+    const summary = report?.error?.summary || report?.error?.code;
+    throw new Error(summary
+      ? `npm audit could not read this project: ${String(summary).split('\n')[0]}`
+      : 'npm audit returned no vulnerabilities map (npm 6 or older?)');
   }
   const out = [];
   for (const [name, v] of Object.entries(vulnerabilities)) {
@@ -276,7 +328,7 @@ export function auditDir(root, dir, { timeout = 60000 } = {}) {
   const lockfile = dir ? `${dir}/package-lock.json` : 'package-lock.json';
   let json;
   try {
-    json = execFileSync('npm', ['audit', '--json'], {
+    json = execFileSync(NPM, ['audit', '--json'], {
       cwd: dirAbs, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout,
       // A huge tree's audit JSON can exceed Node's 1 MB default and get
       // truncated, which parses as a syntax error and reads as "offline".
