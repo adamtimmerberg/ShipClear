@@ -33,7 +33,7 @@ npx shipclear ship
 That runs the full gate and gives you a verdict:
 
 ```
-  ShipClear v1.7.0 — ship report
+  ShipClear v1.8.0 — ship report
   MIT · runs on your machine · nothing is uploaded
 
   Running 26 checks:
@@ -154,12 +154,14 @@ The dependency check reads npm's `package-lock.json`, and finds it wherever it l
 
 **Vulnerable dependencies, and fixing them.** `SHIP-REPORT.md` gets a **Dependencies** section listing every vulnerable package by name — installed version, severity, the advisory with a link you can open, and the version that fixes it — grouped by what you can actually do about it:
 
-- **Fixable right now, safely.** The upgrade stays inside the version ranges your project already allows, so it cannot change how any package is used. `ship` offers to apply these when there is a terminal to ask in; pressing Enter accepts.
-- **Needs a major version bump.** It may require changes to your own code, so ShipClear never applies it unless you ask (`--fix-deps=force`). The report hands you a paste-ready prompt that asks your AI assistant to do the upgrade *and* update your call sites.
-- **Blocked by a version pin in your own `package.json`.** A small upgrade that `npm audit fix` refuses only because you asked for an exact version. `--fix-deps=force` takes it; keeping the pin and accepting the risk knowingly is also a real answer.
-- **No fix published yet.** Nothing to upgrade to. These keep appearing on every run until a fix exists or the package is gone — deliberately: there is no acceptance file, because a tool whose worst failure is a false all-clear should not ship a mechanism for making findings disappear.
+- **Safe to fix right now.** Only a slightly newer version of the same package — the kind of update your project already said it would accept. It cannot change how a package is used, so it cannot break your app. `npx shipclear ship --fix-deps` does all of them.
+- **Needs a bigger upgrade.** A new main version, which can work differently and so may need small changes to your own code. Your decision, never ShipClear's: `--fix-deps=force`.
+- **Your own settings are blocking the fix.** A small update that npm refuses only because your `package.json` asks for one exact version. Same flag takes it; keeping the exact version is a real answer too, as long as it is a choice rather than an assumption.
+- **Nobody has published a fix yet.** Nothing to install. These keep appearing every run until a fix exists or the package is gone — deliberately: there is no acceptance file, because the worst thing a tool like this can do is tell you everything is fine when it is not.
 
-Nothing is upgraded behind your back. With no terminal — a CI job, or an AI assistant running the gate as a tool — `ship` changes nothing and prints the flags instead, and the adapters tell your AI it may run the safe stage but never the forced one.
+**Nothing is upgraded behind your back, and `ship` never stops to ask.** It reports, writes `SHIP-REPORT.md`, and ends — so a run behaves the same in your terminal, in CI, and when an AI assistant runs it as a tool. The decision lives in the report, where you meet it afterwards in your own time.
+
+**If you built this with an AI,** the report's paste-ready prompt tells it to apply the safe upgrades itself, then *ask you* before any that could break something — in plain words, naming what might stop working — fix anything that does break if you say yes, and finish with a summary of everything it changed that makes sense without a technical background. The adapters carry the same rule, so `/safe-to-ship` and friends behave that way without being asked.
 
 Detection is tuned against real-world starter repos, with a false-positive regression test for every fix. And if you have `gitleaks` or `osv-scanner` installed, ShipClear automatically uses them for extra depth — it just never *requires* them.
 

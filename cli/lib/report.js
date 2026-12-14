@@ -139,7 +139,7 @@ const EXPLAIN = {
       }
       if (v.fixClass === FIX_PINNED) {
         const target = v.fixVersion ? ` (${v.fixVersion})` : '';
-        return `A fix for ${v.package} exists${target} and it is not a major version bump — but your package.json asks for a version that excludes it, so \`npm audit fix\` will not override what you asked for. Either take the fix with \`npx shipclear ship --fix-deps=force\`, or keep the pin and accept the risk knowingly. To fix it permanently, widen the version range in package.json (for example \`"${v.installed || '1.2.3'}"\` → \`"^${v.installed || '1.2.3'}"\`) and run \`npm install\`.`;
+        return `A fix for ${v.package} exists${target} and it is only a small version step, not a new main version — but your package.json asks for a version that excludes it, so \`npm audit fix\` will not override what you asked for. Either take the fix with \`npx shipclear ship --fix-deps=force\`, or keep the pin and accept the risk knowingly. To fix it permanently, widen the version range in package.json (for example \`"${v.installed || '1.2.3'}"\` → \`"^${v.installed || '1.2.3'}"\`) and run \`npm install\`.`;
       }
       if (v.fixClass === FIX_BREAKING) {
         const target = v.fixVersion ? ` to ${v.fixVersion}` : '';
@@ -149,26 +149,15 @@ const EXPLAIN = {
     },
   },
   'dependency-fix-available': {
-    title: 'Some of those dependency fixes are one command away',
+    title: 'A dependency fix is available and not applied yet',
     why: 'A known vulnerability with a published fix sitting unapplied is the cheapest thing on this whole report to close.',
     fix: (f) => {
-      const safe = f.safeCount || 0;
-      const breaking = f.breakingCount || 0;
-      const parts = [];
-      if (safe) {
-        parts.push(`${safe} ${safe === 1 ? 'package upgrades' : 'packages upgrade'} within the versions you already allow — these cannot change how any package is used. Apply them with \`npx shipclear ship --fix-deps\`, then re-test.`);
+      const v = f.vuln;
+      if (!v) return 'See the "Dependencies" section of SHIP-REPORT.md for what to run.';
+      if (v.fixClass === FIX_IN_RANGE) {
+        return `\`npx shipclear ship --fix-deps\` upgrades ${v.package} for you. It stays inside the versions your project already accepts, so it cannot change how the package is used.`;
       }
-      if (breaking) {
-        const named = (f.breakingPackages || []).join(', ');
-        parts.push(`${breaking} need${breaking === 1 ? 's' : ''} a major version bump (${named}), which can break your app — so ShipClear never applies ${breaking === 1 ? 'it' : 'them'} unless you ask. \`npx shipclear ship --fix-deps=force\` does it; re-test properly afterwards.`);
-      }
-      if (f.pinnedCount) {
-        parts.push(`${f.pinnedCount} ${f.pinnedCount === 1 ? 'is' : 'are'} blocked by a version pin in your own package.json rather than by a breaking change (${(f.pinnedPackages || []).join(', ')}) — the same \`--fix-deps=force\` applies ${f.pinnedCount === 1 ? 'it' : 'them'}, or you keep the pin and accept the risk knowingly.`);
-      }
-      // Always say the stages out loud. The whole point of splitting them is
-      // that the user knows which half can bite.
-      if (safe && breaking) parts.push('Do the safe ones first: it is a smaller change to re-test, and it shortens the list before you take on the breaking one.');
-      return parts.join(' ');
+      return `${v.package} needs \`npx shipclear ship --fix-deps=force\`, which ShipClear will not run on its own because it can stop a working app from working. The "Dependencies" section of SHIP-REPORT.md explains what it would change.`;
     },
   },
   'generic-secret': {
@@ -330,8 +319,12 @@ export const SEMANTIC_REPORT_STEP =
 const AGENT_PROMPT = [
   '"Read SHIP-REPORT.md in this project and fix every finding, the critical',
   " ones first. Don't rewrite git history, and don't run any shipclear command",
-  ' with --fix-history, --probe, or --fix-deps=force — tell me if a finding',
-  ' needs one and I\'ll run it myself."',
+  " with --fix-history or --probe — tell me if a finding needs one and I'll run",
+  ' it myself. For the vulnerable dependencies: apply the safe upgrades with',
+  ' `npx shipclear ship --fix-deps`, then ask me before any that need --force,',
+  ' telling me in plain words what might stop working. If I say yes and',
+  ' something breaks, fix it. When everything is done, summarise what changed',
+  ' in a way I can follow without being technical."',
 ];
 
 // A major version bump is the one dependency fix that needs code changes —
@@ -353,17 +346,48 @@ function breakingDepsPrompt(breaking) {
   );
 }
 
-/** The staged-fix steps, shared by both verdict branches of nextSteps. */
-function breakingDepsSteps(breaking, n) {
+/**
+ * The staged-fix steps.
+ *
+ * `withPrompt` is false wherever AGENT_PROMPT has already been printed — it
+ * now carries the dependency protocol itself, and two quoted prompts on one
+ * screen leaves the reader deciding which one to paste. Only the cleared
+ * verdict, which prints no agent prompt of its own, gets one here.
+ */
+function breakingDepsSteps(forced, n, { withPrompt = true } = {}) {
   const lines = [];
-  lines.push(`   ${n}. ${breaking.length} dependenc${breaking.length === 1 ? 'y needs' : 'ies need'} a major version upgrade to close a known`);
-  lines.push('      vulnerability. That can change how the package is used, so ShipClear never');
-  lines.push('      applies it on its own. Paste this into your project AI chat:');
-  lines.push('');
-  for (const l of breakingDepsPrompt(breaking)) lines.push(`        ${l}`);
-  lines.push('');
-  lines.push('      Or do it yourself: `npx shipclear ship --fix-deps=force`, then re-test the');
-  lines.push('      app properly — run it, and exercise the features that use these packages.');
+  // One decision from the reader's side: these are the upgrades ShipClear
+  // will not make on its own. Whether that is because of a new main version
+  // or because of a pin they wrote is detail for the report, not for the
+  // three lines that tell them what is left.
+  const breaking = forced.filter((v) => v.fixClass === FIX_BREAKING);
+  const one = forced.length === 1;
+  const names = forced.map((v) => v.package).join(', ');
+  lines.push(...wrap(
+    `${forced.length} vulnerable ${one ? 'package needs' : 'packages need'} a bigger upgrade than ShipClear`
+    + ` will do on its own (${names}), because ${one ? 'it' : 'they'} could stop your app working.`,
+    { first: `   ${n}. `, rest: '      ', width: 78 }
+  ));
+  if (withPrompt) {
+    if (breaking.length) {
+      lines.push('      Paste this into your project AI chat:');
+      lines.push('');
+      for (const l of breakingDepsPrompt(breaking)) lines.push(`        ${l}`);
+      lines.push('');
+    }
+    lines.push('      Rather do it yourself? `npx shipclear ship --fix-deps=force`, then run');
+    lines.push('      the app and try the parts that use these packages.');
+  } else {
+    // The prompt in the step above already tells the assistant to raise these
+    // and to repair anything that breaks, so this only has to say so and
+    // point at where the detail lives.
+    lines.push(...wrap(
+      'The prompt above tells your AI assistant to ask you about these first, in plain'
+      + ' words, and to fix anything that breaks if you say yes. Every version and advisory'
+      + ' is in the "Dependencies" section of SHIP-REPORT.md.',
+      { first: '      ', rest: '      ', width: 78 }
+    ));
+  }
   return lines;
 }
 
@@ -432,7 +456,7 @@ export function nextSteps(verdict, { quick = false, rule = true, breakingDeps = 
   lines.push('');
   if (breakingDeps.length) {
     lines.push('');
-    lines.push(...breakingDepsSteps(breakingDeps, n++));
+    lines.push(...breakingDepsSteps(breakingDeps, n++, { withPrompt: false }));
     lines.push('');
   }
   lines.push(`   ${n++}. Run \`npx shipclear ship\` again, and keep going until the verdict changes.`);
@@ -569,6 +593,16 @@ export function splitDependencies(findings) {
   };
 }
 
+/**
+ * Everything `npm audit fix` will not apply on its own — a new main version,
+ * or a fix a version pin excludes. Both take the same flag and both are the
+ * user's call, so the next steps treat them as one group.
+ */
+export function forcedDeps(findings) {
+  const { breaking, pinned } = splitDependencies(findings.filter((f) => !f.resolved));
+  return [...breaking, ...pinned];
+}
+
 /** `tar-fs 2.1.1` — or the vulnerable range when the lockfile had no version. */
 const depVersion = (v) => v.installed || (v.range ? `(${v.range})` : '');
 
@@ -611,19 +645,19 @@ export function dependencySection(findings) {
   out.push('## Dependencies');
   out.push('');
   const tally = [`**${vulns.length} vulnerable package${vulns.length === 1 ? '' : 's'}**`];
-  if (safe.length) tally.push(`${safe.length} fixable now, safely`);
-  if (breaking.length) tally.push(`${breaking.length} needing a major version bump`);
-  if (pinned.length) tally.push(`${pinned.length} blocked by a version pin`);
-  if (unfixable.length) tally.push(`${unfixable.length} with no published fix`);
+  if (safe.length) tally.push(`${safe.length} safe to fix now`);
+  if (breaking.length) tally.push(`${breaking.length} needing a bigger upgrade`);
+  if (pinned.length) tally.push(`${pinned.length} blocked by your own settings`);
+  if (unfixable.length) tally.push(`${unfixable.length} with no fix published`);
   out.push(tally.join(' · '));
   out.push('');
   out.push('These are published vulnerabilities in packages your project installs. The code is not yours, but it runs as part of your app. Severity is npm\'s own rating; a dependency used only to build or test the project is marked **dev only**, because it never runs where your users are.');
   out.push('');
 
   if (safe.length) {
-    out.push(`### Fixable right now, safely (${safe.length})`);
+    out.push(`### Safe to fix right now (${safe.length})`);
     out.push('');
-    out.push('These upgrade **within the version ranges your project already allows**, so they cannot change how any package is used. ShipClear will apply them for you:');
+    out.push('These only need a slightly newer version of the same package — the kind of update your project already said it would accept. They cannot change the way a package is used, so they cannot break your app. One command does all of them:');
     out.push('');
     out.push('```bash');
     out.push('npx shipclear ship --fix-deps');
@@ -631,14 +665,18 @@ export function dependencySection(findings) {
     out.push('');
     out.push(...DEP_TABLE_HEAD, ...safe.map(depRow));
     out.push('');
-    out.push('Re-test the app afterwards. The upgrade cannot change an API, but it is still a change.');
+    out.push('Start the app once afterwards, just to see it still runs. Nothing here should change how it behaves.');
     out.push('');
   }
 
   if (breaking.length) {
-    out.push(`### Needing a major version bump (${breaking.length}) — your call`);
+    out.push(`### Needs a bigger upgrade (${breaking.length}) — your decision`);
     out.push('');
-    out.push('A major version can change how a package is used, so applying these may require changes to your own code. **ShipClear never applies them unless you ask.** Applying them rewrites `package.json` as well as `package-lock.json` — `package.json` is a file you commit, so the new versions appear in your next diff.');
+    out.push('Fixing these means moving to a **new main version** of the package. A new main version can work differently from the old one, so your app may need small changes to its own code to keep working. That is why **ShipClear never does this on its own** — it could stop a working app from working, and that has to be your call, not a surprise.');
+    out.push('');
+    out.push('**The easy way:** if you built this with an AI assistant, ask it to handle them. The prompt in "What to do next" tells it to explain each one to you first, do the upgrade only if you agree, fix anything that stops working, and then tell you in plain words what it changed.');
+    out.push('');
+    out.push('**To do it yourself:**');
     out.push('');
     out.push('```bash');
     out.push('npx shipclear ship --fix-deps=force');
@@ -646,37 +684,39 @@ export function dependencySection(findings) {
     out.push('');
     out.push(...DEP_TABLE_HEAD, ...breaking.map(depRow));
     out.push('');
-    out.push('Do the safe group first if you have one — it is a smaller change to re-test, and it shortens this list. After a forced upgrade, re-test the app properly: run it, exercise the features that use these packages, and run your tests if you have them.');
+    out.push('Two things to know. This also edits `package.json`, which is a file saved into git, so the new version numbers will show up as a change in your project — that is normal. And afterwards, start the app and use the parts that depend on these packages, so you find any problem now rather than after you ship. If you have a safe group above, do that one first: it is quicker to check, and it makes this list shorter.');
     out.push('');
   }
 
   if (pinned.length) {
-    out.push(`### Blocked by a version pin in your package.json (${pinned.length}) — your call`);
+    out.push(`### Your own settings are blocking the fix (${pinned.length}) — your decision`);
     out.push('');
-    out.push('A fix exists for each of these and **none of them is a major version bump** — but your `package.json` asks for a version that excludes the fix, so `npm audit fix` leaves them alone rather than overriding what you asked for. npm calls this "outside the stated dependency range".');
+    out.push('Good news first: a fix exists for each of these, and **none of them needs a new main version** — they are small updates. The hold-up is that your `package.json` asks for one exact version of the package, and the fix is a different one, so npm leaves it alone rather than overriding what you asked for.');
     out.push('');
-    out.push('Two honest options. Take the fix:');
+    out.push('**The easy way:** ask your AI assistant, same as the group above — it will explain each one and check the app afterwards.');
+    out.push('');
+    out.push('**To do it yourself:**');
     out.push('');
     out.push('```bash');
     out.push('npx shipclear ship --fix-deps=force');
     out.push('```');
     out.push('');
-    out.push('…which rewrites the pin in `package.json` to allow the fix — a file you commit, so it will appear in your next diff. Or keep the pin and accept the risk knowingly, which is a real choice when the pin is deliberate (a known incompatibility further up your tree, a reproducible build). What is not an option is assuming it has been handled: it has not.');
-    out.push('');
     out.push(...DEP_TABLE_HEAD, ...pinned.map(depRow));
     out.push('');
-    out.push('If you want the fix *and* the pin gone for good, widen the range in `package.json` (for example `"2.1.1"` → `"^2.1.1"`) and run `npm install` — then this will apply itself on every future update.');
+    out.push('That updates the version written in `package.json` so the fix can be installed. Keeping the exact version is also a real answer — sometimes it is pinned on purpose, because something else in the project needs that version — but then you are choosing to live with the vulnerability, and that is only a sound choice if it is a choice. What does not work is assuming it has been dealt with.');
+    out.push('');
+    out.push('To stop it coming back, put a `^` in front of the version in `package.json` (for example `"2.1.1"` becomes `"^2.1.1"`) and run `npm install`. That tells npm small updates are welcome, and fixes like this will then apply themselves.');
     out.push('');
   }
 
   if (unfixable.length) {
-    out.push(`### No fix published yet (${unfixable.length}) — your call`);
+    out.push(`### Nobody has published a fix yet (${unfixable.length}) — your decision`);
     out.push('');
-    out.push('No patched version exists, so there is nothing to upgrade to. Accept the risk knowingly — often reasonable for a low-severity issue, or one in a dev-only dependency — or replace the package with an alternative.');
+    out.push('There is no repaired version of these packages to move to, so there is nothing to install. Two things you can do: decide the risk is acceptable and carry on — often fair enough for a minor issue, or one in a package used only while building the project, never by your live app — or swap the package for a different one that does the same job.');
     out.push('');
     out.push(...DEP_TABLE_HEAD, ...unfixable.map(depRow));
     out.push('');
-    out.push('**These will reappear on every run until a fix is published or the package is gone.** That is deliberate: ShipClear has no mechanism for making a finding disappear, because a tool whose worst failure is a false all-clear should not ship one.');
+    out.push('**These will keep appearing every time you run ShipClear, until a fix is published or the package is gone.** That is on purpose, and it is not something you can switch off. ShipClear has no way to hide a finding, because the worst thing a tool like this can do is tell you everything is fine when it is not.');
     out.push('');
   }
   return out;
@@ -699,17 +739,18 @@ export function dependencyLines(findings) {
     const named = serious.slice(0, 4).map((v) => `${v.package} ${depVersion(v)} (${v.npmSeverity}${v.dev ? ', dev only' : ''})`.replace(/  +/g, ' '));
     lines.push(`      most serious: ${named.join(' · ')}${serious.length > 4 ? ` and ${serious.length - 4} more` : ''}`);
   }
+  // Plain words, matching the report's own headings. "Major version bump" and
+  // "version pin" are the precise terms and they are in the report where there
+  // is room to explain them; four lines in a terminal is not that room.
   if (safe.length) {
-    lines.push(`      ${safe.length} fixable now, safely      → npx shipclear ship --fix-deps`);
+    lines.push(`      ${safe.length} safe to fix now, cannot break your app → npx shipclear ship --fix-deps`);
   }
-  if (breaking.length) {
-    lines.push(`      ${breaking.length} need${breaking.length === 1 ? 's' : ''} a major version bump → npx shipclear ship --fix-deps=force`);
-  }
-  if (pinned.length) {
-    lines.push(`      ${pinned.length} blocked by your own version pin${pinned.length === 1 ? '' : 's'} (not a major bump) → npx shipclear ship --fix-deps=force`);
+  if (breaking.length + pinned.length) {
+    const n = breaking.length + pinned.length;
+    lines.push(`      ${n} need${n === 1 ? 's' : ''} a bigger upgrade, your decision  → npx shipclear ship --fix-deps=force`);
   }
   if (unfixable.length) {
-    lines.push(`      ${unfixable.length} with no published fix yet — accept knowingly, or replace the package`);
+    lines.push(`      ${unfixable.length} with no fix published yet — nothing to install; see the report`);
   }
   lines.push('      Every package, with advisory links: the "Dependencies" section of SHIP-REPORT.md');
   lines.push('');
@@ -872,8 +913,15 @@ export function renderTerminal({ findings, notes, verdict, fixes = [], version, 
   const depLines = dependencyLines(allOpen);
   if (depLines.length) lines.push(...depLines);
   // "No findings" must not be printed over a dozen vulnerable packages just
-  // because they render in their own block.
-  if (open.length === 0 && depLines.length === 0) lines.push('  No findings. Nice.');
+  // because they render in their own block — nor over work that was just
+  // done. "No findings. Nice." directly above "Fixed for you: upgraded 2
+  // packages" reads as though nothing had been wrong, which is both
+  // confusing and quietly ungenerous about the thing the user just chose.
+  if (open.length === 0 && depLines.length === 0) {
+    lines.push(fixes.length
+      ? '  Nothing left over — everything found was fixed for you.'
+      : '  No findings. Nice.');
+  }
   if (fixes.length) {
     lines.push('');
     lines.push('  Fixed for you:');
@@ -897,7 +945,7 @@ export function renderTerminal({ findings, notes, verdict, fixes = [], version, 
   }
 
   lines.push('');
-  lines.push(...nextSteps(verdict, { quick, breakingDeps: splitDependencies(allOpen).breaking, credentials: hasCredentialFinding(allOpen) }));
+  lines.push(...nextSteps(verdict, { quick, breakingDeps: forcedDeps(allOpen), credentials: hasCredentialFinding(allOpen) }));
 
   lines.push('');
   // `cat` does not exist in cmd.exe. PowerShell aliases both `cat` and
@@ -1023,7 +1071,7 @@ export function renderMarkdown({ findings, notes, verdict, fixes = [], version, 
   // markdown, so the same lines are stripped of their leading spaces.
   // rule:false — the markdown already has its own heading, and the terminal's
   // separator rules would render as stray box-drawing characters in it.
-  for (const line of nextSteps(verdict, { rule: false, breakingDeps: splitDependencies(allOpen).breaking, credentials: hasCredentialFinding(allOpen) }).slice(1)) out.push(line.replace(/^\s{3}/, '').trimEnd());
+  for (const line of nextSteps(verdict, { rule: false, breakingDeps: forcedDeps(allOpen), credentials: hasCredentialFinding(allOpen) }).slice(1)) out.push(line.replace(/^\s{3}/, '').trimEnd());
   // The checklist goes after the next steps that point at it, so it is the
   // last thing in the report and the last thing a reader meets. It used to
   // sit above them, which left "listed at the end of SHIP-REPORT.md" naming

@@ -196,6 +196,13 @@ export function fixDependencies(root, lockDirs, { force = false, timeout = 30000
   const fixedKeys = [];
   const introduced = [];
   const failed = [];
+  // Whether any upgrade that actually landed was a new main version. NOT the
+  // same as `force`: --force also applies pin-blocked fixes, which are small
+  // steps within the same main version. Reporting "a major version bump can
+  // change how a package is used" after upgrading js-yaml 3.13.0 to 3.15.3
+  // describes something that did not happen, and a warning that does not
+  // match what you just did is how people learn to skim warnings.
+  let majorApplied = false;
 
   for (const dir of lockDirs) {
     const before = auditDir(root, dir);
@@ -232,6 +239,7 @@ export function fixDependencies(root, lockDirs, { force = false, timeout = 30000
     for (const v of before.vulns) {
       if (remainingKeys.has(vulnKey(v))) continue;
       fixedKeys.push(vulnKey(v));
+      if (v.fixClass === FIX_BREAKING) majorApplied = true;
       const from = v.installed ? ` ${v.installed}` : '';
       const to = v.fixVersion ? ` → ${v.fixVersion}` : '';
       applied.push(`${v.package}${from}${to}${v.npmSeverity ? ` (${v.npmSeverity})` : ''}`);
@@ -246,7 +254,23 @@ export function fixDependencies(root, lockDirs, { force = false, timeout = 30000
       }
     }
   }
-  return { applied, fixedKeys, introduced, failed };
+  return { applied, fixedKeys, introduced, failed, majorApplied };
+}
+
+/**
+ * The line that reports an upgrade, and the advice that follows it.
+ *
+ * Split out because the advice depends on what actually landed, not on which
+ * flag was typed: `--force` also applies pin-blocked fixes, which are small
+ * steps inside the same main version. Warning about a new main version after
+ * one of those describes something that did not happen, and a warning that
+ * does not match what you just did teaches people to skim warnings.
+ */
+export function upgradeSummary(applied, majorApplied) {
+  const after = majorApplied
+    ? ' One of these moved to a new main version, which can work differently from the old one: start the app and use the parts that depend on these packages.'
+    : ' Start the app once to see it still runs.';
+  return `Upgraded ${applied.length} vulnerable package${applied.length === 1 ? '' : 's'}: ${applied.join(', ')}.${after}`;
 }
 
 /**

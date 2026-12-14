@@ -5,7 +5,7 @@ import os from 'node:os';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { runGate, isEnvFile, isKeyFile } from '../lib/checks.js';
-import { applyFixes, resetHistory, installHook, envExampleFrom, GITIGNORE_BLOCK, fixDependencies, fixStages } from '../lib/fix.js';
+import { applyFixes, resetHistory, installHook, envExampleFrom, GITIGNORE_BLOCK, fixDependencies, fixStages, upgradeSummary } from '../lib/fix.js';
 import { vulnKey, FIX_NONE } from '../lib/audit.js';
 import { renderTerminal, renderMarkdown, verdictOf, VERDICT_TEXT, banner, checkLine, checksHeading } from '../lib/report.js';
 import { REGISTRY } from '../lib/registry.js';
@@ -32,11 +32,14 @@ Usage:
                            Upgrade vulnerable dependencies that can be fixed
                            within the versions you already allow — these cannot
                            change how a package is used. Without this flag,
-                           ship offers the choice when there is a terminal to
-                           ask in, and changes nothing when there is not.
+                           ship upgrades nothing and never stops to ask: it
+                           reports, and the Dependencies section of
+                           SHIP-REPORT.md carries the decision.
   shipclear ship --fix-deps=force
-                           Also apply the major version bumps. These can break
-                           your app, so re-test it properly afterwards.
+                           Also apply the upgrades npm will not make on its
+                           own: new main versions, and fixes your own
+                           package.json pins exclude. These can stop a working
+                           app from working, so try it properly afterwards.
   shipclear ship --strict  Same, but treat ANY finding as a failure (exit 1 unless
                            the verdict is CLEARED) — for CI and the README badge
   shipclear ship --probe https://your-app.com
@@ -213,108 +216,19 @@ function depFixMode(args) {
   return 'invalid';
 }
 
-/** `tar-fs 2.1.1 → 2.1.3 (high)` */
-const depLine = (v) =>
-  `${v.package}${v.installed ? ` ${v.installed}` : ''}${v.fixVersion ? ` → ${v.fixVersion}` : ''}`
-  + ` (${v.npmSeverity}${v.dev ? ', dev only' : ''})`;
-
-/**
- * Offer the staged dependency fix.
- *
- * Same contract as --probe, for the same reason: this changes something
- * outside ShipClear's own output, so it is never reached by accident. The
- * safe stage is pre-selected because it cannot break the app — a user who
- * presses Enter gets the thing that is always correct to do. The breaking
- * stage names the majors before it is chosen, never after.
- *
- * With no terminal — a CI job, or an AI assistant invoking the gate as a
- * tool — it mutates nothing and reports the flags instead. That is what
- * makes the same command safe for both audiences: the distinction is about
- * consequences, not about who is typing.
- */
-async function offerDepFix(vulns) {
-  const { safe, breaking, pinned, forced } = fixStages(vulns);
-  if (!safe.length && !forced.length) return { stage: null };
-  if (!process.stdin.isTTY) {
-    const forcedWhy = [
-      breaking.length ? `${breaking.length} needing a major version bump` : null,
-      pinned.length ? `${pinned.length} blocked by a version pin` : null,
-    ].filter(Boolean).join(' and ');
-    const flags = [
-      safe.length ? `\`npx shipclear ship --fix-deps\` applies the ${safe.length} safe one${safe.length === 1 ? '' : 's'}` : null,
-      forced.length ? `\`npx shipclear ship --fix-deps=force\` also applies the ${forcedWhy}` : null,
-    ].filter(Boolean);
-    return { stage: null, why: `there is no terminal here to ask in, so nothing was changed. ${flags.join('; ')}.` };
-  }
-
-  console.log('');
-  console.log(`  ${safe.length + forced.length} vulnerable ${safe.length + forced.length === 1 ? 'package has' : 'packages have'} a fix available.`);
-  console.log('');
-  let n = 1;
-  const choices = {};
-  if (safe.length) {
-    choices[String(n)] = 'safe';
-    console.log(`    ${n++}) Safe fixes only — ${safe.length} package${safe.length === 1 ? '' : 's'}`);
-    for (const v of safe.slice(0, 8)) console.log(`       ${depLine(v)}`);
-    if (safe.length > 8) console.log(`       …and ${safe.length - 8} more`);
-    console.log('       Within the versions you already allow — this cannot change how any');
-    console.log('       package is used. Re-test afterwards anyway; it is still a change.');
-    console.log('');
-  }
-  if (forced.length) {
-    choices[String(n)] = 'force';
-    console.log(`    ${n++}) ${safe.length ? 'Also the ' : 'The '}${forced.length} npm will not apply on its own — ${safe.length ? 'and ' : ''}your call`);
-    // Listed apart because the decision differs. A major bump may need code
-    // changes; a pin is something the user chose and can unchoose.
-    for (const v of breaking.slice(0, 6)) console.log(`       ${depLine(v)}  ← MAJOR, may require changes to your code`);
-    if (breaking.length > 6) console.log(`       …and ${breaking.length - 6} more major bumps`);
-    for (const v of pinned.slice(0, 6)) console.log(`       ${depLine(v)}  ← not a major bump; your package.json pin excludes it`);
-    if (pinned.length > 6) console.log(`       …and ${pinned.length - 6} more blocked by a pin`);
-    if (breaking.length) {
-      console.log('       A major version can change how a package is used, so this can break');
-      console.log('       your app. Re-test it properly: run it, and use the features that');
-      console.log('       depend on these packages.');
-    }
-    if (pinned.length) {
-      console.log('       The pinned ones are small version steps that npm refuses only because');
-      console.log('       your package.json asks for a version that excludes them. Taking the fix');
-      console.log('       overrides that pin.');
-    }
-    // Said at the moment of the decision, because it is the part people do
-    // not expect: --force rewrites package.json as well as the lockfile, and
-    // package.json is a file you commit.
-    console.log('       This rewrites package.json as well as package-lock.json — package.json is');
-    console.log('       a file you commit, so the new versions will show up in your next diff.');
-    console.log('');
-  }
-  choices[String(n)] = null;
-  console.log(`    ${n}) Fix nothing for now`);
-  // The default is the stage that cannot break anything. If there is no safe
-  // stage at all, the default is to do nothing — a bare Enter must never
-  // reach a forced major upgrade.
-  const fallback = safe.length ? '1' : String(n);
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const answer = await rl.question(`\n  Choose [${fallback}]: `);
-  rl.close();
-  const picked = answer.trim() || fallback;
-  if (!(picked in choices)) return { stage: null, why: `"${answer.trim()}" is not one of the options, so nothing was changed.` };
-  return { stage: choices[picked] };
-}
-
 /**
  * Run the chosen stage and fold the result into the findings, the same way
  * applyFixes does — a vulnerability that is genuinely gone is marked
  * resolved so the verdict reflects the repo as it now is.
  */
 function applyDepFix(root, lockDirs, findings, fixes, notes, force) {
-  const { applied, fixedKeys, introduced, failed } = fixDependencies(root, lockDirs, { force });
+  const { applied, fixedKeys, introduced, failed, majorApplied } = fixDependencies(root, lockDirs, { force });
   const gone = new Set(fixedKeys);
   for (const f of findings) {
     if (f.id === 'dependency-vulns' && f.vuln && gone.has(vulnKey(f.vuln))) f.resolved = true;
   }
   if (applied.length) {
-    fixes.push(`Upgraded ${applied.length} vulnerable package${applied.length === 1 ? '' : 's'}: ${applied.join(', ')}.`
-      + ` Re-test your app${force ? ' properly — a major version bump can change how a package is used' : ''}.`);
+    fixes.push(upgradeSummary(applied, majorApplied));
     // The aggregate "fixes are available" finding is only resolved when
     // nothing fixable is left, so a half-applied stage still says so.
     const stillFixable = findings.some((f) => f.id === 'dependency-vulns' && !f.resolved && f.vuln && f.vuln.fixClass !== FIX_NONE);
@@ -352,27 +266,33 @@ async function cmdShip(root, { fix = true, fixHistory = false, strict = false, p
   // sit in the way of the reset: resetHistory refuses while other findings
   // are open, and a vulnerable package is one of them.
   //
-  // --no-fix suppresses the offer entirely. Someone who passed it is asking
+  // --no-fix suppresses it entirely. Someone who passed it is asking
   // ShipClear not to touch their project, and a lockfile rewrite is the
   // largest touch it has.
+  //
+  // Without a --fix-deps flag, `ship` does NOT upgrade anything and does not
+  // stop to ask: it reports, writes SHIP-REPORT.md, and ends. An earlier
+  // version paused here with an interactive menu, which read as the gate
+  // interrupting itself halfway through — a question in the middle of a run
+  // whose whole job is to produce a report. The report is where the decision
+  // belongs, because it is the thing the user (or their AI assistant) reads
+  // afterwards and can act on in their own time.
   {
     const vulns = findings.filter((f) => f.id === 'dependency-vulns' && !f.resolved && f.vuln).map((f) => f.vuln);
     const lockDirs = [...new Set(vulns.map((v) => path.posix.dirname(v.lockfile)).map((d) => (d === '.' ? '' : d)))];
     if (!fix) {
       if (vulns.some((v) => v.fixClass !== FIX_NONE)) {
-        notes.push('--no-fix: the dependency upgrades were not offered. `npx shipclear ship --fix-deps` applies the safe ones when you want them.');
+        notes.push('--no-fix: no dependency was upgraded. `npx shipclear ship --fix-deps` applies the safe ones when you want them.');
       }
     } else if (depFix === 'invalid') {
-      notes.push('--fix-deps was not applied: the only values are `--fix-deps` (safe upgrades) and `--fix-deps=force` (also major version bumps).');
+      notes.push('--fix-deps was not applied: the only values are `--fix-deps` (the upgrades that cannot break your app) and `--fix-deps=force` (also the ones that can).');
+    } else if (depFix === 'ask') {
+      // Nothing to say here: the Dependencies section of the report lists
+      // every package with the command for its group. A note repeating that
+      // would be the third copy on one screen.
     } else if (vulns.length) {
-      let stage = depFix === 'ask' ? null : depFix;
-      if (depFix === 'ask') {
-        const decision = await offerDepFix(vulns);
-        stage = decision.stage;
-        if (!stage && decision.why) notes.push(`Dependency upgrades: ${decision.why}`);
-      }
-      if (stage) applyDepFix(root, lockDirs, findings, fixes, notes, stage === 'force');
-    } else if (depFix !== 'ask') {
+      applyDepFix(root, lockDirs, findings, fixes, notes, depFix === 'force');
+    } else {
       notes.push('--fix-deps was not applied: there are no vulnerable dependencies to upgrade.');
     }
   }

@@ -608,24 +608,18 @@ const RUNNERS = {
       return out;
     }
     const fixable = audit.vulns.filter((v) => v.fixClass !== FIX_NONE);
-    if (!fixable.length) return out;
-    const safe = fixable.filter((v) => v.fixClass === FIX_IN_RANGE);
-    const breaking = fixable.filter((v) => v.fixClass === FIX_BREAKING);
-    // A pin is the user's own doing, so it is reported apart from a breaking
-    // change: same command applies it, different decision behind it.
-    const pinned = fixable.filter((v) => v.fixClass === FIX_PINNED);
-    // One aggregate finding, not one per package. The per-package detail is
-    // already in the check above; repeating it here would say everything
-    // twice in the same report.
-    out.push({
-      id: 'dependency-fix-available',
-      severity: 'info',
-      safeCount: safe.length,
-      breakingCount: breaking.length,
-      breakingPackages: breaking.map((v) => v.package),
-      pinnedCount: pinned.length,
-      pinnedPackages: pinned.map((v) => v.package),
-    });
+    // One finding per package, because the count is read as a number of
+    // packages: the progress line says "Dependency fixes you have not applied
+    // — N to look at", and an aggregate finding made that N say 1 while the
+    // report underneath it listed two packages. A check that contradicts the
+    // report it writes is the defect 1.6.1 shipped to fix, in a third place.
+    //
+    // They are `info` and render nowhere of their own — the Dependencies
+    // section already lists every package once — so this adds a truthful
+    // count without saying anything twice.
+    for (const v of fixable) {
+      out.push({ id: 'dependency-fix-available', severity: 'info', file: v.lockfile, vuln: v });
+    }
     return out;
   },
 };

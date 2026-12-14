@@ -9,7 +9,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runGate } from '../cli/lib/checks.js';
 import { REGISTRY } from '../cli/lib/registry.js';
-import { applyFixes, resetHistory } from '../cli/lib/fix.js';
+import { applyFixes, resetHistory, upgradeSummary } from '../cli/lib/fix.js';
 import { verdictOf, renderMarkdown, renderTerminal, VERDICT_TEXT, EXPLAIN, banner, checkLine, checksHeading, tallyLine, nextSteps, DISCLAIMER, SEMANTIC_CHECKS, SEMANTIC_REPORT_STEP } from '../cli/lib/report.js';
 import { findSecrets, looksPlaceholder, personalPaths } from '../cli/lib/patterns.js';
 import { githubSlug, badgeMarkdown, withBadge, workflowYaml, installBadge, WORKFLOW_REL, MIN_CLI_VERSION, defaultBranch, badgeBranchIn } from '../cli/lib/badge.js';
@@ -1291,17 +1291,32 @@ console.log('\nadapters');
     /Never run `shipclear ship --fix-history` on the user's behalf/.test(cmd));
   check('generic instructions carry the same rule',
     /Never run `shipclear ship --fix-history` on the user's behalf/.test(generic));
-  // The dependency fix is the one place an adapter is *allowed* to change the
-  // project, and only the half that cannot break it. --force accepts major
-  // bumps, overrides pins the user chose, and rewrites package.json — same
-  // class of decision as rewriting history, so it stays human.
+  // The dependency fix is the one place an adapter is allowed to change the
+  // project. The safe half it may just do; the forced half needs the user's
+  // consent first, obtained in conversation rather than through a terminal
+  // prompt — and the agent owns the consequences of what it asked for.
   for (const [rel, text] of [['safe-to-ship', cmd], ['generic instructions', generic]]) {
-    check(`${rel} forbids the forced dependency upgrade`,
-      /Never run `shipclear ship --fix-deps=force`/.test(text), text.slice(0, 200));
     check(`${rel} permits the safe dependency upgrade, so the easy fix still happens`,
-      /--fix-deps\` applies upgrades within the version ranges/.test(text));
+      /Run `npx shipclear ship --fix-deps` yourself/.test(text), rel);
+    check(`${rel} requires asking the user before any forced upgrade`,
+      /ask the user before touching anything/.test(text)
+      && /Only after they say yes, run `npx shipclear ship --fix-deps=force`/.test(text), rel);
+    check(`${rel} says plainly that a forced upgrade can break the app`,
+      /can stop a working app from working/.test(text), rel);
     check(`${rel} says --force rewrites package.json, not just the lockfile`,
       /rewrites `package\.json` as well as the lockfile/.test(text));
+    // The half that is easy to leave out: having asked and been told yes, the
+    // agent is responsible for the fallout, not the user.
+    check(`${rel} makes the agent repair what a forced upgrade breaks`,
+      /If the upgrade broke something, fix it/.test(text), rel);
+    // The user's explicit requirement: a closing summary anyone can read.
+    check(`${rel} requires a plain-English summary at the end`,
+      /plain-English summary of everything that changed/.test(text)
+      && /no technical background/.test(text), rel);
+    // Jargon is the thing that makes a consent question meaningless: a user
+    // cannot agree to a risk described in words they do not know.
+    check(`${rel} forbids jargon in the question it asks`,
+      /do not say "semver major", "transitive", or "breaking change" without explaining/.test(text), rel);
   }
 }
 
@@ -2198,9 +2213,16 @@ console.log('\nship report output');
       !/Rotate the keys/.test(depOnly), depOnly);
     check('...and still opens with something to do', /1\. Fix the findings/.test(depOnly), depOnly);
     // The staged fix is the actionable part of a dependency block, so the
-    // breaking upgrade has to reach the next steps with its real versions.
-    check('...and hands over a paste-ready prompt naming the package and versions',
-      /Upgrade minimist from 0\.0\.8 to 1\.2\.8/.test(depOnly), depOnly);
+    // pending upgrade has to reach the next steps by name — but through the
+    // one prompt already printed above it, not a second quoted block.
+    check('...and names the package waiting on a decision',
+      /minimist/.test(depOnly) && /ask you about these first/.test(depOnly), depOnly);
+    check('...and offers exactly one prompt to paste, not two',
+      (depOnly.match(/"Read SHIP-REPORT\.md/g) || []).length === 1
+      && !/"Upgrade minimist/.test(depOnly), depOnly);
+    check('...with that one prompt covering the dependency upgrades',
+      /apply the safe upgrades with/.test(depOnly)
+      && /ask me before any that need --force/.test(depOnly), depOnly);
   }
   // A reader who has installed nothing can only run it through npx, so every
   // instruction to re-run has to say so.
@@ -2229,11 +2251,18 @@ console.log('\nship report output');
   })());
   check('...with the guardrail inside the quoted prompt, where a copy will take it', (() => {
     const quoted = bad.slice(bad.indexOf('"Read SHIP-REPORT.md'), bad.indexOf('run it myself."'));
-    // Each flag asserted on its own, not as one joined string: the list has
-    // grown once already (--fix-deps=force), and pinning the punctuation
-    // between them makes every future addition look like a regression.
-    return /Don't rewrite git history/.test(quoted)
-      && /--fix-history/.test(quoted) && /--probe/.test(quoted) && /--fix-deps=force/.test(quoted);
+    // Each flag asserted on its own, not as one joined string: pinning the
+    // punctuation between them makes every future addition look like a
+    // regression.
+    //
+    // --fix-history and --probe stay forbidden outright. --force is different:
+    // the agent may run it, but only after asking — so the guardrail the copy
+    // has to carry is the asking, not a prohibition.
+    const flat = quoted.replace(/\n\s*/g, ' ');
+    return /Don't rewrite git history/.test(flat)
+      && /--fix-history/.test(flat) && /--probe/.test(flat)
+      && /ask me before any that need --force/.test(flat)
+      && /If I say yes and something breaks, fix it/.test(flat);
   })());
   // `cat` is not a command in cmd.exe; PowerShell aliases both, so `type` is
   // the one that works in either Windows shell.
@@ -2487,6 +2516,24 @@ console.log('\ndependency audit parsing');
       withDryRun.minimist.fixClass === 'breaking', withDryRun.minimist.fixClass);
   }
 
+  // What the user is told after an upgrade must describe what landed, not
+  // which flag was typed. --force applies pin-blocked fixes too, and those
+  // are small steps inside the same main version. Both branches tested here
+  // because the major one needs a network fixture to reach otherwise.
+  {
+    const pinOnly = upgradeSummary(['ws 8.17.0 → 8.23.2 (high)'], false);
+    check('a pin-blocked upgrade is not described as a new main version',
+      !/new main version/.test(pinOnly) && /Start the app once to see it still runs/.test(pinOnly), pinOnly);
+    const major = upgradeSummary(['minimist 0.0.8 → 1.2.8 (critical)'], true);
+    check('a real major bump says so, and says what to go and try',
+      /new main version/.test(major) && /use the parts that depend on these packages/.test(major), major);
+    check('...and both name the package and both versions',
+      /ws 8\.17\.0 → 8\.23\.2/.test(pinOnly) && /minimist 0\.0\.8 → 1\.2\.8/.test(major));
+    check('...with the count agreeing with the list',
+      /Upgraded 2 vulnerable packages: a, b\./.test(upgradeSummary(['a', 'b'], false)),
+      upgradeSummary(['a', 'b'], false));
+  }
+
   // npm 10 ignores `--json` for `audit fix` and prints its plan as plain
   // lines. Node 20 ships npm 10, so this was the majority of supported
   // installs — and reading only the JSON shape meant every one of those users
@@ -2557,10 +2604,16 @@ console.log('\ndependency report section');
   check('the report gives dependencies their own section', md.includes('## Dependencies'), md.slice(0, 200));
   // Grouped by what can be done, because that is the only grouping a reader
   // can act on.
-  check('...grouped by fix path', md.includes('### Fixable right now, safely (1)')
-    && md.includes('### Needing a major version bump (1)')
-    && md.includes('### Blocked by a version pin in your package.json (1)')
-    && md.includes('### No fix published yet (1)'));
+  // Headings are deliberately jargon-free: a reader with no technical
+  // background has to be able to tell which group applies to them.
+  check('...grouped by what can be done, in plain language',
+    md.includes('### Safe to fix right now (1)')
+    && md.includes('### Needs a bigger upgrade (1) — your decision')
+    && md.includes('### Your own settings are blocking the fix (1) — your decision')
+    && md.includes('### Nobody has published a fix yet (1) — your decision'), md);
+  check('...with no jargon left in the headings',
+    !/^###.*(semver|major version bump|dependency range|transitive)/im.test(md),
+    (md.match(/^###.*$/gm) || []).join(' | '));
   check('...naming every package, its version and its advisory link',
     ['safe-one', 'major-one', 'pinned-one', 'stuck-one'].every((p) => md.includes(`\`${p}\``))
     && md.includes('https://github.com/advisories/GHSA-aaaa-bbbb-cccc'));
@@ -2569,7 +2622,8 @@ console.log('\ndependency report section');
   // The whole reason there is no acceptance file: nothing may make a finding
   // disappear in a tool whose worst failure is a false all-clear.
   check('...and says plainly that an unfixable one will keep reappearing',
-    /reappear on every run/.test(md), md.slice(md.indexOf('### No fix published')));
+    /keep appearing every time you run ShipClear/.test(md)
+    && /no way to hide a finding/.test(md), md.slice(md.indexOf('### Nobody has published')));
 
   // A dozen vulnerable packages as a dozen What/Why/Fix entries bury the one
   // hardcoded secret that actually needs a person.
@@ -2581,8 +2635,12 @@ console.log('\ndependency report section');
   const term = renderTerminal({ findings: all, notes: [], verdict: 'SHIP_WITH_FIXES', version: '9.9.9', checks: [] });
   check('the terminal gets a tally and the commands, not every package',
     term.includes('Dependencies — 4 vulnerable packages')
-    && term.includes('1 fixable now, safely')
+    && term.includes('1 safe to fix now')
     && !term.includes('why it matters'), term);
+  // The two groups that need --force are one line, because from the reader's
+  // side they are one decision: the upgrades ShipClear will not make alone.
+  check('...with the two forced groups counted together as one decision',
+    /2 need a bigger upgrade, your decision/.test(term), term);
   check('...and points at the report section by its heading',
     term.includes('"Dependencies" section of SHIP-REPORT.md'), term);
   // 1.6.1 shipped because a pointer named a position the content was not at.
@@ -2591,15 +2649,32 @@ console.log('\ndependency report section');
   // The paste-ready prompt carries only the upgrades that need code changes.
   // The safe ones ShipClear applies itself a keystroke later, and two agents
   // editing one lockfile is a conflict rather than a fix.
-  check('the AI prompt carries the breaking upgrade',
-    /Upgrade major-one from 1\.0\.0 to 3\.0\.0/.test(md), md.slice(md.indexOf('What to do next')));
-  check('...and not the safe one, which ShipClear applies itself',
-    !/Upgrade safe-one/.test(md));
-  check('...and tells the AI to update the call sites', /update every call site/.test(md));
-  // An agent let loose on --fix-deps=force rewrites the lockfile and can
-  // break the app, so the guardrail travels inside the quoted prompt.
-  check('the copy-paste guardrail names the forced fix',
-    md.includes('--fix-deps=force — tell me if a finding'), md);
+  check('the report names the packages needing a decision',
+    /major-one/.test(md) && /pinned-one/.test(md), md.slice(md.indexOf('## Dependencies')));
+  // A cleared verdict prints no agent prompt of its own, so the breaking
+  // upgrade is the only thing there is to hand over — and it carries the real
+  // versions and the instruction to update the call sites.
+  {
+    const clearedMd = renderMarkdown({
+      findings: [finding(vuln({ package: 'major-one', severity: 'low', npmSeverity: 'moderate', fixClass: 'breaking', fixVersion: '3.0.0' }))],
+      notes: [], verdict: 'CLEARED', version: '9.9.9', checks: [],
+    });
+    check('a cleared verdict still hands over the breaking upgrade as a prompt',
+      /Upgrade major-one from 1\.0\.0 to 3\.0\.0/.test(clearedMd), clearedMd.slice(clearedMd.indexOf('What to do next')));
+    check('...telling the AI to update the call sites',
+      /update every call site/.test(clearedMd));
+    check('...and not the safe upgrades, which ShipClear applies itself',
+      !/Upgrade safe-one/.test(clearedMd));
+  }
+  // The prompt may be pasted into a chat that never saw the adapter rules, so
+  // the whole dependency protocol has to travel inside the quoted text: do the
+  // safe ones, ask before the forced ones, repair the fallout, and explain it
+  // in plain words at the end.
+  check('the copy-paste guardrail carries the dependency protocol',
+    /apply the safe upgrades with/.test(md)
+    && /ask me before any that need --force/.test(md)
+    && /plain words what might stop working/.test(md)
+    && /without being technical/.test(md), md.slice(md.indexOf('Read SHIP-REPORT.md'), md.indexOf('Read SHIP-REPORT.md') + 800));
 }
 
 
@@ -2611,9 +2686,11 @@ console.log('\ndependency report section');
 console.log('\nstaged dependency fix (needs npm + network)');
 {
   const bin = path.join(here, '../cli/bin/shipclear.js');
-  // tar-fs 2.1.1 with a caret range: the fix (2.1.6) is in-range, so plain
-  // `npm audit fix` will apply it. Pinning it instead is the other case,
-  // covered by the parser tests, which need no network.
+  // Two vulnerable packages, not one, with caret ranges so the fixes are
+  // in-range and plain `npm audit fix` will apply them. Two matters: with a
+  // single package, a count of findings and a count of packages are the same
+  // number, so the count assertions below cannot tell a correct
+  // implementation from the aggregate-finding bug they exist to catch.
   const dir = emptyRepo('dep-staged');
   let built = false;
   let buildError = '';
@@ -2621,11 +2698,13 @@ console.log('\nstaged dependency fix (needs npm + network)');
     // `npm` is `npm.cmd` on Windows, which Node will not spawn without a shell
     // since 20.12 — the same trap cli/lib/audit.js names.
     execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
-      ['install', 'tar-fs@2.1.1', '--package-lock-only', '--no-audit', '--no-fund'],
+      ['install', 'tar-fs@2.1.1', 'js-yaml@3.13.0', '--package-lock-only', '--no-audit', '--no-fund'],
       { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 120000,
         shell: process.platform === 'win32' });
     const pkg = path.join(dir, 'package.json');
-    fs.writeFileSync(pkg, fs.readFileSync(pkg, 'utf8').replace('"tar-fs": "2.1.1"', '"tar-fs": "^2.1.1"'));
+    // Widen the exact versions npm wrote into carets, so the fixes land in
+    // the safe group rather than the pin-blocked one.
+    fs.writeFileSync(pkg, fs.readFileSync(pkg, 'utf8').replace(/"(\d)/g, '"^$1'));
     built = fs.existsSync(path.join(dir, 'package-lock.json'));
   } catch (err) {
     built = false;
@@ -2651,6 +2730,29 @@ console.log('\nstaged dependency fix (needs npm + network)');
     check('the gate finds the vulnerable package and says a safe fix exists',
       vulnsOf(dir).some((v) => v.package === 'tar-fs' && v.fixClass === 'in-range'),
       JSON.stringify(vulnsOf(dir).map((v) => [v.package, v.fixClass])));
+
+    // The progress line reads "Dependency fixes you have not applied — N to
+    // look at", and a reader takes N to be a number of packages. It was the
+    // number of *findings*, and an aggregate finding made it say 1 over a
+    // report listing two packages. Same defect as 1.6.1's, in a third place:
+    // a number the output states and nothing compares to the output itself.
+    {
+      const gate = runGate(dir);
+      const packages = gate.findings.filter((f) => f.id === 'dependency-vulns' && !f.resolved).length;
+      const fixable = gate.findings.filter((f) => f.id === 'dependency-vulns' && f.vuln && f.vuln.fixClass !== 'none').length;
+      const vulnCheck = gate.checks.find((c) => c.id === 'dependency-vulns');
+      const fixCheck = gate.checks.find((c) => c.id === 'dependency-fixes-available');
+      check('the vulnerability check counts packages, not something else',
+        vulnCheck.count === packages, `${vulnCheck.count} vs ${packages}`);
+      check('the fixes check counts packages too, so the two lines agree',
+        fixCheck.count === fixable, `${fixCheck.count} vs ${fixable}`);
+      // The report is written from the same findings, so if the counts above
+      // are right this holds — but it is the sentence the user actually
+      // compares the progress line against, so assert it rather than infer it.
+      const md = renderMarkdown({ ...gate, verdict: verdictOf(gate.findings), version: '9.9.9' });
+      check('...and the report says the same number out loud',
+        md.includes(`**${packages} vulnerable package`), (md.match(/\*\*\d+ vulnerable package[^*]*\*\*/) || ['not found'])[0]);
+    }
     // The version the user is moved TO is the most useful number in the row,
     // and npm omits it in exactly this case (`fixAvailable: true`), so it has
     // to come from the dry-run plan.
@@ -2663,17 +2765,21 @@ console.log('\nstaged dependency fix (needs npm + network)');
     const lockBefore = fs.readFileSync(lockPath, 'utf8');
     const pkgBefore = fs.readFileSync(pkgPath, 'utf8');
 
-    // THE safety property, and the one that makes the same command correct
-    // for a person and for an AI assistant invoking the gate as a tool.
-    // spawnSync gives the child no TTY, which is exactly how an agent or a CI
-    // job runs it: there is nobody to ask, so nothing may be changed.
+    // THE safety property: a plain `ship` reports and upgrades nothing. It
+    // does not stop to ask either — the gate's job is to produce a report,
+    // and a question in the middle of a run was what made 1.7.0 feel unlike
+    // the release before it. The decision lives in SHIP-REPORT.md, where the
+    // user or their AI assistant meets it afterwards.
     const quiet = spawnSync('node', [bin, 'ship'], { cwd: dir, encoding: 'utf8', timeout: 300000 });
-    check('with no terminal, a plain ship changes no lockfile',
+    check('a plain ship changes no lockfile',
       fs.readFileSync(lockPath, 'utf8') === lockBefore);
     check('...and no package.json', fs.readFileSync(pkgPath, 'utf8') === pkgBefore);
-    check('...and says so, with the flag that would do it',
-      /no terminal here to ask in/.test(quiet.stdout) && /--fix-deps/.test(quiet.stdout),
-      quiet.stdout.slice(-600));
+    check('...and never blocks waiting for an answer',
+      quiet.status !== null && !/Choose \[/.test(quiet.stdout), quiet.stdout.slice(-300));
+    check('...and the report carries the decision instead',
+      fs.readFileSync(path.join(dir, 'SHIP-REPORT.md'), 'utf8').includes('## Dependencies'));
+    check('...naming the command for the safe group',
+      /npx shipclear ship --fix-deps\n/.test(fs.readFileSync(path.join(dir, 'SHIP-REPORT.md'), 'utf8')));
 
     // --no-fix means "do not touch my project", and a lockfile rewrite is the
     // largest touch ShipClear has.
@@ -2683,17 +2789,31 @@ console.log('\nstaged dependency fix (needs npm + network)');
 
     // And the flag does apply it, which is the other half of the contract.
     const applied = spawnSync('node', [bin, 'ship', '--fix-deps'], { cwd: dir, encoding: 'utf8', timeout: 300000 });
+    // "No findings. Nice." sitting directly above "Fixed for you: upgraded 2
+    // packages" reads as though nothing had been wrong.
+    check('...without claiming there was nothing to find',
+      !/No findings\. Nice\./.test(applied.stdout)
+      && /everything found was fixed for you/.test(applied.stdout),
+      applied.stdout.slice(-500));
     check('--fix-deps applies the safe upgrade',
       fs.readFileSync(lockPath, 'utf8') !== lockBefore, applied.stdout.slice(-600));
-    check('...and reports which package moved, and to where',
-      /Upgraded 1 vulnerable package: tar-fs 2\.1\.1 → 2\.1\.\d/.test(applied.stdout),
-      applied.stdout.slice(-800));
-    check('...and the vulnerability is actually gone afterwards',
-      vulnsOf(dir).every((v) => v.package !== 'tar-fs'),
+    check('...and reports which packages moved, and to where',
+      /Upgraded 2 vulnerable packages:/.test(applied.stdout)
+      && /tar-fs 2\.1\.1 → 2\.1\.\d/.test(applied.stdout)
+      && /js-yaml 3\.13\.0 → 3\.\d/.test(applied.stdout),
+      applied.stdout.slice(applied.stdout.indexOf('Fixed for you'), applied.stdout.indexOf('Fixed for you') + 400));
+    check('...and the vulnerabilities are actually gone afterwards',
+      vulnsOf(dir).every((v) => v.package !== 'tar-fs' && v.package !== 'js-yaml'),
       JSON.stringify(vulnsOf(dir).map((v) => v.package)));
     // A fix that cannot break the app still must not claim more than it did.
-    check('...without claiming a major version bump it did not make',
-      !/major version bump can change/.test(applied.stdout));
+    // The closing advice keys off what landed, not off which flag was typed:
+    // --force also applies pin-blocked fixes, which are small steps within
+    // the same main version, and warning about a new main version after one
+    // of those describes something that did not happen.
+    check('...without claiming a bigger upgrade than it made',
+      !/new main version/.test(applied.stdout)
+      && /Start the app once to see it still runs/.test(applied.stdout),
+      applied.stdout.slice(applied.stdout.indexOf('Upgraded'), applied.stdout.indexOf('Upgraded') + 300));
   }
   fs.rmSync(dir, { recursive: true, force: true });
 }
